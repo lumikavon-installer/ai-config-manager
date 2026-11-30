@@ -85,6 +85,20 @@ An application with automatic participation off is never added to `deferred`. If
 
 ## Conflict resolution
 
+The desktop also exports enabled configurations (including its AI
+configuration) as an encrypted ZIP containing `.ai-config-manager/sync.enc`.
+The archive password uses the same Argon2id/AES-GCM envelope as repository sync.
+Import accepts that file at the ZIP root or under one top-level GitHub repository
+folder. Git metadata and all other repository files are ignored. Items are
+matched by stable ID; where a file's installation-local ID differs, one unique
+enabled local file with the same label may match. Only registered, enabled local
+targets are considered. Application IDs and kinds must match. Local callback
+paths and file paths are never restored from the archive. File targets must
+already exist. Import keeps local content on equal/newer timestamps and reports
+unavailable callbacks per item without blocking other eligible items. Unknown
+and disabled entries are skipped. Credentials, tokens, repository settings,
+history, callbacks, and device paths are excluded from export.
+
 Both backends decrypt the current remote bundle and merge each configuration by stable ID. The configuration with the later `updated_at` wins. File/AI timestamps come from the file modification time; application timestamps come from the callback. Equal timestamps use the content digest as a deterministic tie-breaker. Remote-only entries are preserved, and disabled configurations are not applied locally. Older v1 entries without per-item timestamps inherit the bundle creation time.
 
 A successful upload is followed by applying remote winners only to locally registered configurations selected for that attempt: enabled items for global manual runs, enabled items belonging to the requested application for application manual runs, and `enabled && auto_sync` items for scheduled runs. Concurrent local edits are checked again and never blindly replaced. AI imports retain encrypted local storage and use revision checks and the history journal. GitHub 409/422 write races and custom Git branch lease conflicts trigger bounded refetch/merge/retry (at most three attempts). An invalid envelope, wrong password or malformed remote data fails the attempt; an application callback that is offline or rejects the update is deferred instead of failing the whole attempt. Device clocks must be accurate for timestamp ordering.

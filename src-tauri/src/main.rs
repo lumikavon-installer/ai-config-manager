@@ -4,15 +4,16 @@ use ai_config_core::rest as rest_api;
 mod settings;
 mod sync_scheduler;
 use ai_config_core::sync::{
-    default_git_branch, ApplicationRegistration, CreateRepositoryRequest, CreateRepositoryResult,
-    NativeSyncSecrets, RepositoryTestRequest, RepositoryTestResult, SyncPolicy, SyncProvider,
-    SyncRecord, SyncStore, SyncView,
+    default_git_branch, ApplicationRegistration, ArchiveResult, CreateRepositoryRequest,
+    CreateRepositoryResult, NativeSyncSecrets, RepositoryTestRequest, RepositoryTestResult,
+    SyncPolicy, SyncProvider, SyncRecord, SyncStore, SyncView, MAX_ARCHIVE_BYTES,
 };
 use ai_config_core::{
     ConfigView, EndpointKind, Error, HistoryEntry, NativeVault, ProbeResult, SaveRequest, Store,
 };
 use serde::Serialize;
 use settings::{Settings, SettingsState};
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -20,6 +21,8 @@ use tauri::{
     Emitter, Manager, State,
 };
 use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_dialog::DialogExt;
+use zeroize::Zeroizing;
 
 type Core = Arc<Store>;
 type Sync = Arc<SyncStore>;
@@ -159,7 +162,6 @@ async fn sync_run(app: tauri::AppHandle, sync: State<'_, Sync>) -> Result<SyncVi
     let sync = sync.inner().clone();
     blocking(move || {
         let result = sync.run_sync();
-        let _ = app.emit("sync-changed", ());
         let _ = app.emit("config-changed", ());
         result
     })
@@ -216,6 +218,103 @@ async fn sync_history(sync: State<'_, Sync>) -> Result<Vec<SyncRecord>, Error> {
 async fn sync_cleanup(sync: State<'_, Sync>) -> Result<SyncView, Error> {
     let sync = sync.inner().clone();
     blocking(move || sync.cleanup()).await
+}
+#[tauri::command]
+async fn sync_export_archive(
+    app: tauri::AppHandle,
+    sync: State<'_, Sync>,
+    password: String,
+) -> Result<Option<ArchiveResult>, Error> {
+    let sync = sync.inner().clone();
+    let password = Zeroizing::new(password);
+    blocking(move || {
+        let Some(path) = app
+            .dialog()
+            .file()
+            .add_filter("ZIP archive", &["zip"])
+            .set_file_name("ai-config-manager-configs.zip")
+            .blocking_save_file()
+        else {
+            return Ok(None);
+        };
+        let path = path.into_path().map_err(|_| {
+            error(
+                "SYNC_ARCHIVE",
+                "Could not access the selected archive path.",
+            )
+        })?;
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        {
+            return Err(error("SYNC_ARCHIVE", "Choose a .zip archive path."));
+        }
+        let output = sync.export_archive(&password)?;
+        let write = || -> std::io::Result<()> {
+            let mut file = tempfile::NamedTempFile::new_in(
+                path.parent().ok_or(std::io::ErrorKind::InvalidInput)?,
+            )?;
+            file.write_all(&output.archive)?;
+            file.as_file().sync_all()?;
+            file.persist(&path)?;
+            Ok(())
+        };
+        write().map_err(|_| error("IO", "Could not write the selected archive."))?;
+        Ok(Some(output.result))
+    })
+    .await
+}
+#[tauri::command]
+async fn sync_import_archive(
+    app: tauri::AppHandle,
+    sync: State<'_, Sync>,
+    password: String,
+) -> Result<Option<ArchiveResult>, Error> {
+    let sync = sync.inner().clone();
+    let password = Zeroizing::new(password);
+    blocking(move || {
+        let Some(path) = app
+            .dialog()
+            .file()
+            .add_filter("ZIP archive", &["zip"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = path.into_path().map_err(|_| {
+            error(
+                "SYNC_ARCHIVE",
+                "Could not access the selected archive path.",
+            )
+        })?;
+        let read_error = || error("IO", "Could not read the selected archive.");
+        if !std::fs::metadata(&path)
+            .map_err(|_| read_error())?
+            .is_file()
+        {
+            return Err(read_error());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .map_err(|_| read_error())?
+            .take(MAX_ARCHIVE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| read_error())?;
+        if bytes.len() > MAX_ARCHIVE_BYTES {
+            return Err(error(
+                "SYNC_FILE_TOO_LARGE",
+                "The archive exceeds the supported size.",
+            ));
+        }
+        let result = sync.import_archive(&bytes, &password)?;
+        let _ = app.emit("sync-changed", ());
+        if result.item_count > 0 || !result.issues.is_empty() {
+            let _ = app.emit("config-changed", ());
+        }
+        Ok(Some(result))
+    })
+    .await
 }
 fn app_name(language: &str) -> &'static str {
     if language == "en" {
@@ -473,6 +572,14 @@ fn main() {
         // Register first: a second launch exits and restores the existing window,
         // including when the first instance is minimized or hidden in the tray.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+        // Visibility is controlled by silent-start and tray availability, not by
+        // the last session's hidden/minimized state.
+        .plugin(tauri_plugin_window_state::Builder::new()
+            .with_state_flags(tauri_plugin_window_state::StateFlags::SIZE
+                | tauri_plugin_window_state::StateFlags::POSITION
+                | tauri_plugin_window_state::StateFlags::MAXIMIZED)
+            .build())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--silent"])))
         .setup(|app| {
             let store = Arc::new(Store::new(Store::default_path()?, Arc::new(NativeVault::new())));
@@ -573,6 +680,8 @@ fn main() {
             sync_save_policy,
             sync_history,
             sync_cleanup,
+            sync_export_archive,
+            sync_import_archive,
             autostart_set,
             window_hide,
             window_control

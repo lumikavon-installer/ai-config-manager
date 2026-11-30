@@ -26,6 +26,8 @@ fn main() {
             "sync_save_policy",
             "sync_history",
             "sync_cleanup",
+            "sync_export_archive",
+            "sync_import_archive",
             "autostart_set",
             "window_hide",
             "window_control",

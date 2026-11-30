@@ -98,6 +98,7 @@ fn err(code: &str) -> Error {
             "GIT_FAILED" => "The Git operation failed.",
             "SYNC_INTERFACE" => "Use an absolute local socket path and a valid HTTP callback path.",
             "SYNC_CALLBACK" => "The application sync interface is unavailable or returned an invalid response.",
+            "SYNC_ARCHIVE" => "The ZIP must contain exactly one regular .ai-config-manager/sync.enc at the root or inside the repository folder.",
             "SYNC_APPLICATION" => "Use stable application and configuration IDs and a nonempty application name.",
             "SYNC_POLICY" => "Use a sync interval of 1 to 1440 minutes and retention of 0 to 3650 days.",
             "SYNC_LOCAL_CHANGED" => "The local configuration changed during sync; it was not overwritten.",

@@ -1011,6 +1011,27 @@ dialog .actions {
 .sync-deferred small {
   color: var(--warn-text);
 }
+.sync-archive {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+.sync-archive h3 {
+  margin: 0 0 10px;
+}
+.sync-archive > label,
+.sync-archive > input,
+.sync-archive > small {
+  display: block;
+  width: 100%;
+}
+.sync-archive > input {
+  margin: 6px 0;
+}
+.sync-archive > small {
+  color: var(--muted);
+  line-height: 1.6;
+}
 .repository-probe {
   margin-top: 14px;
   padding: 12px 14px;

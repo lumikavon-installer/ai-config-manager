@@ -115,6 +115,8 @@ type Props = {
   targetDirty: boolean;
   onRepo: (value: string) => void; onToken: (value: string) => void;
   onPassword: (value: string) => void;
+  archivePassword: string; onArchivePassword: (value: string) => void;
+  archiveBusy: boolean; onExportArchive: () => void; onImportArchive: () => void;
    onSaveTarget: () => void; onRefresh: () => void; onRun: (appId?: string) => void;
    onAutoSync: (item: SyncItem, enabled: boolean) => void;
   onToggle: (item: SyncItem, enabled: boolean) => void; onRemove: (item: SyncItem) => void;
@@ -248,6 +250,17 @@ export default function SyncPanels(props: Props) {
       <div className="actions">
         <button className="primary" disabled={busy || !configured || props.targetDirty || sync.running || !enabledCount} onClick={() => props.onRun()}>{t.syncNow}</button></div>
     </SettingsSection>
+    <div className="sync-archive" aria-label={t.syncArchive}>
+      <h3>{t.syncArchive}</h3>
+      <label htmlFor="sync-archive-password">{t.syncArchivePassword}</label>
+      <input id="sync-archive-password" type="password" value={props.archivePassword} autoComplete="new-password"
+        onChange={(event) => props.onArchivePassword(event.target.value)} />
+      <small>{t.syncArchiveHelp}</small>
+      <div className="actions">
+        <button onClick={props.onExportArchive} disabled={busy || props.archiveBusy || !props.archivePassword}>{props.archiveBusy ? t.syncArchiveWorking : t.syncArchiveExport}</button>
+        <button onClick={props.onImportArchive} disabled={busy || props.archiveBusy || !props.archivePassword}>{props.archiveBusy ? t.syncArchiveWorking : t.syncArchiveImport}</button>
+      </div>
+    </div>
     <div className="sync-status">
       <div><small>{t.syncLastAt}</small><strong>{sync.status.last_synced_at || "—"}</strong></div>
       <div><small>{t.syncApplicationCount}</small><strong>{enabledCount}</strong></div>

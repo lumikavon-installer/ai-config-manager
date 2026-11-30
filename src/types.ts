@@ -103,6 +103,7 @@ export type DeferredItem = {
   kind: "ai_config" | "file" | "application";
   reason: string;
 };
+export type SyncArchiveResult = { item_count: number; skipped_count: number; ai_config_updated: boolean; issues: DeferredItem[] };
 export type RepositoryProbeResult = {
   ok: boolean;
   readable: boolean;

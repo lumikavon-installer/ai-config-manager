@@ -89,6 +89,8 @@ beforeEach(() => {
       return { ...settings, sync };
     }
     if (command === "sync_read") return sync;
+    if (command === "sync_export_archive") return { item_count: 2, skipped_count: 1, ai_config_updated: false, issues: [] };
+    if (command === "sync_import_archive") return { item_count: 1, skipped_count: 2, ai_config_updated: false, issues: [] };
     if (command === "sync_history") return sync.records ?? [];
     if (command === "sync_register_application") {
       const request = args?.request as SyncApplicationRequest;
@@ -169,6 +171,28 @@ async function openTarget() {
 }
 
 describe("configuration sync card", () => {
+  it("exports and imports encrypted ZIP packages without exposing the password", async () => {
+    await openSync();
+    await tab("同步列表");
+    const password = screen.getByLabelText("配置包密码");
+    await userEvent.type(password, "synthetic-archive-password");
+    await userEvent.click(screen.getByRole("button", { name: "导出配置 ZIP" }));
+    await waitFor(() => expect(ipc.invoke).toHaveBeenCalledWith("sync_export_archive", {
+      password: "synthetic-archive-password",
+    }));
+    expect(await screen.findByText(/已导出 2 项/)).toBeInTheDocument();
+    expect(password).toHaveValue("");
+
+    await userEvent.type(password, "synthetic-archive-password");
+    await userEvent.click(screen.getByRole("button", { name: "导入配置 ZIP" }));
+    await userEvent.click(screen.getByRole("button", { name: "继续" }));
+    await waitFor(() => expect(ipc.invoke).toHaveBeenCalledWith("sync_import_archive", {
+      password: "synthetic-archive-password",
+    }));
+    expect(await screen.findByText(/已导入 1 项/)).toBeInTheDocument();
+    expect(password).toHaveValue("");
+  });
+
   it("saves the target and shows status when syncing a registered application", async () => {
     sync.items.push(applicationItem());
     await openSync();

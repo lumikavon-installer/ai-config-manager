@@ -8,10 +8,13 @@ use std::sync::{
     Mutex,
 };
 use std::time::Duration;
+#[path = "sync_archive.rs"]
+mod archive;
 #[path = "sync_bundle.rs"]
 mod bundle;
 #[path = "sync_git.rs"]
 mod git;
+pub use archive::{ArchiveExport, ArchiveResult, MAX_ARCHIVE_BYTES};
 
 pub const SYNC_SCHEMA_VERSION: u32 = 1;
 pub const SYNC_REMOTE_PATH: &str = ".ai-config-manager/sync.enc";
@@ -168,6 +171,15 @@ pub struct DeferredItem {
     pub kind: SyncKind,
     /// Fixed protocol code describing why the item waits for the next attempt.
     pub reason: String,
+}
+
+fn item_issue(item: &SyncItem, reason: impl Into<String>) -> DeferredItem {
+    DeferredItem {
+        id: item.id.clone(),
+        label: item.label.clone(),
+        kind: item.kind.clone(),
+        reason: reason.into(),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-import-archive"
+description = "Enables the sync_import_archive command without any pre-configured scope."
+commands.allow = ["sync_import_archive"]
+
+[[permission]]
+identifier = "deny-sync-import-archive"
+description = "Denies the sync_import_archive command without any pre-configured scope."
+commands.deny = ["sync_import_archive"]

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import TitleBar from "./TitleBar";
 import SettingsSection from "./SettingsSection";
-import SyncPanels, { EMPTY_APPLICATION, policyDraftOf, repositoryCode, type ApplicationDraft, type PolicyDraft, type SyncTab } from "./SyncPanels";
+import SyncPanels, { EMPTY_APPLICATION, deferredReason, policyDraftOf, repositoryCode, type ApplicationDraft, type PolicyDraft, type SyncTab } from "./SyncPanels";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { messages } from "./i18n";
@@ -20,6 +20,7 @@ import type {
   SyncProvider,
   SyncRecord,
   SyncView,
+  SyncArchiveResult,
 } from "./types";
 import "./styles.css";
 const empty: ConfigView = {
@@ -137,6 +138,8 @@ export default function App() {
     [syncToken, setSyncToken] = useState(""),
     [syncPassword, setSyncPassword] = useState("");
   const [syncBusy, setSyncBusy] = useState(false);
+  const [archivePassword, setArchivePassword] = useState("");
+  const [archiveBusy, setArchiveBusy] = useState(false);
   const [repositoryProbe, setRepositoryProbe] = useState<RepositoryProbeResult | null>(null);
   const [repositoryTesting, setRepositoryTesting] = useState(false);
   const [repositoryCreating, setRepositoryCreating] = useState(false);
@@ -272,7 +275,8 @@ export default function App() {
       sync_application_interface: t.applicationInvalid,
       sync_application_network: t.applicationFailed,
       sync_application_offline: t.syncApplicationOffline,
-      sync_application_timeout: t.applicationFailed,
+      sync_archive: t.syncArchiveInvalid,
+      sync_decrypt: t.syncArchivePasswordInvalid,
       sync_application_response: t.applicationFailed,
       sync_application_conflict: t.conflictError,
       sync_registration: t.applicationInvalid,
@@ -502,6 +506,34 @@ export default function App() {
         // Keep the error above; status will refresh on the next read.
       }
     } finally {
+      setSyncBusy(false);
+    }
+  }
+  async function transferArchive(mode: "export" | "import") {
+    if (uiBusy || confirmationPending.current || !archivePassword) return;
+    if (mode === "import" && configDirty && !(await confirm(t.dirtyPrompt))) return;
+    if (mode === "import" && !(await confirm(t.syncArchiveConfirm))) return;
+    setArchiveBusy(true);
+    setSyncBusy(true);
+    const password = archivePassword;
+    setArchivePassword("");
+    try {
+      const result = await invoke<SyncArchiveResult | null>(`sync_${mode}_archive`, { password });
+      if (!result) return;
+      if (mode === "import" && result.ai_config_updated) {
+        const updated = safeEditorView(await invoke<ConfigView>("config_read"));
+        setConfig(updated);
+        setDraft(updated);
+        setKey("");
+        setConfigStale(false);
+      }
+      const count = mode === "export" ? t.syncArchiveExported : t.syncArchiveImported;
+      const failures = result.issues.map((entry) => `${entry.label}: ${deferredReason(entry.reason, t)}`);
+      notice([count(result.item_count), t.syncArchiveSkipped(result.skipped_count), ...failures].join(" · "), failures.length > 0);
+    } catch (error) {
+      notice(errorText(error), true);
+    } finally {
+      setArchiveBusy(false);
       setSyncBusy(false);
     }
   }
@@ -1242,6 +1274,8 @@ export default function App() {
     targetDirty={syncSettingsDirty}
     onRepo={(value) => editTarget(setSyncRepo, value)} onToken={(value) => editTarget(setSyncToken, value)}
     onPassword={(value) => editTarget(setSyncPassword, value)}
+    archivePassword={archivePassword} onArchivePassword={setArchivePassword} archiveBusy={archiveBusy}
+    onExportArchive={() => void transferArchive("export")} onImportArchive={() => void transferArchive("import")}
     onSaveTarget={() => void saveSyncSettings()} onRefresh={() => void refreshSync()}
     onRun={(appId) => void runSync(appId)}
     onAutoSync={(item, enabled) => void toggleApplicationAutoSync(item, enabled)}

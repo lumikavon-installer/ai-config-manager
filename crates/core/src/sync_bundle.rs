@@ -2,15 +2,15 @@ use super::*;
 use chrono::{DateTime, Utc};
 
 #[derive(Clone, Serialize, Deserialize)]
-struct BundleItem {
-    id: String,
-    label: String,
-    kind: SyncKind,
-    path: Option<String>,
+pub(super) struct BundleItem {
+    pub(super) id: String,
+    pub(super) label: String,
+    pub(super) kind: SyncKind,
+    pub(super) path: Option<String>,
     #[serde(default)]
-    updated_at: String,
+    pub(super) updated_at: String,
     #[serde(deserialize_with = "read_content", serialize_with = "write_content")]
-    content: Zeroizing<String>,
+    pub(super) content: Zeroizing<String>,
 }
 fn read_content<'de, D: serde::Deserializer<'de>>(
     input: D,
@@ -29,9 +29,9 @@ struct Bundle {
     created_at: String,
     items: Vec<BundleItem>,
 }
-struct LocalSnapshot {
+pub(super) struct LocalSnapshot {
     item: SyncItem,
-    data: Option<BundleItem>,
+    pub(super) data: Option<BundleItem>,
     revision: String,
 }
 pub(super) struct SyncResult {
@@ -145,17 +145,7 @@ impl SyncStore {
                     })
                 });
             if !unchanged || remote.sha.is_none() {
-                let bundle = Bundle {
-                    format: "ai-config-manager-sync-bundle-v1".into(),
-                    created_at: Utc::now().to_rfc3339(),
-                    items: merged.into_values().collect(),
-                };
-                let plaintext =
-                    Zeroizing::new(serde_json::to_vec(&bundle).map_err(|_| err("SYNC_BUNDLE"))?);
-                if plaintext.len() as u64 > MAX_BUNDLE_BYTES {
-                    return Err(err("SYNC_FILE_TOO_LARGE"));
-                }
-                let encrypted = encrypt_bundle(secret, &plaintext)?;
+                let encrypted = encode_bundle(secret, merged.into_values().collect())?;
                 let pushed = if let Some(git) = &git {
                     git.push(&encrypted, remote.sha.as_deref())
                         .map(|sha| RemoteFile {
@@ -243,91 +233,94 @@ impl SyncStore {
         }
     }
 
-    fn capture_local(&self, items: &[SyncItem]) -> Result<(Vec<LocalSnapshot>, Vec<DeferredItem>)> {
+    pub(super) fn capture_local(
+        &self,
+        items: &[SyncItem],
+    ) -> Result<(Vec<LocalSnapshot>, Vec<DeferredItem>)> {
         let mut snapshots = Vec::with_capacity(items.len());
         let mut deferred = Vec::new();
         let mut total = 0;
         for item in items {
-            let (content, revision, updated_at) = match item.kind {
-                SyncKind::AiConfig => match self.store.sync_export()? {
-                    Some((yaml, revision, time)) => {
-                        (Zeroizing::new(yaml.as_bytes().to_vec()), revision, time)
-                    }
-                    None => {
-                        snapshots.push(LocalSnapshot {
-                            item: item.clone(),
-                            data: None,
-                            revision: "missing".into(),
-                        });
-                        continue;
-                    }
-                },
-                SyncKind::File => {
-                    let path =
-                        validate_file_path(item.path.as_deref().ok_or_else(|| err("SYNC_PATH"))?)?;
-                    let before = fs::metadata(&path)
-                        .and_then(|metadata| metadata.modified())
-                        .map_err(|_| err("IO"))?;
-                    let content =
-                        Zeroizing::new(read_bounded(&path)?.ok_or_else(|| err("SYNC_PATH"))?);
-                    let after = fs::metadata(&path)
-                        .and_then(|metadata| metadata.modified())
-                        .map_err(|_| err("IO"))?;
-                    if before != after {
-                        return Err(err("SYNC_LOCAL_CHANGED"));
-                    }
-                    let revision = hash(&content);
-                    (content, revision, DateTime::<Utc>::from(after).to_rfc3339())
+            let snapshot = self.capture_item(item);
+            let snapshot = match snapshot {
+                Ok(snapshot) => snapshot,
+                Err(error) if item.kind == SyncKind::Application => {
+                    deferred.push(item_issue(item, error.code));
+                    continue;
                 }
-                SyncKind::Application => {
-                    let interface = &item
-                        .application
-                        .as_ref()
-                        .ok_or_else(|| err("SYNC_APPLICATION"))?
-                        .sync_interface;
-                    match crate::sync_application::fetch(interface) {
-                        Ok(config) => {
-                            let revision = hash(&config.content);
-                            (config.content, revision, config.updated_at)
-                        }
-                        // A third-party application that is not running, or that
-                        // answers badly, must not block the other items.
-                        Err(error) => {
-                            deferred.push(DeferredItem {
-                                id: item.id.clone(),
-                                label: item.label.clone(),
-                                kind: item.kind.clone(),
-                                reason: error.code,
-                            });
-                            continue;
-                        }
-                    }
-                }
+                Err(error) => return Err(error),
             };
-            if content.len() as u64 > MAX_ITEM_BYTES {
-                return Err(err("SYNC_FILE_TOO_LARGE"));
-            }
-            total += (content.len() as u64).div_ceil(3) * 4;
+            total += snapshot
+                .data
+                .as_ref()
+                .map_or(0, |data| data.content.len() as u64);
             if total > MAX_BUNDLE_BYTES {
                 return Err(err("SYNC_FILE_TOO_LARGE"));
             }
-            snapshots.push(LocalSnapshot {
-                item: item.clone(),
-                revision,
-                data: Some(BundleItem {
-                    id: item.id.clone(),
-                    label: item.label.clone(),
-                    kind: item.kind.clone(),
-                    path: item.path.clone(),
-                    updated_at,
-                    content: Zeroizing::new(STANDARD.encode(&content)),
-                }),
-            });
+            snapshots.push(snapshot);
         }
         Ok((snapshots, deferred))
     }
 
-    fn apply_remote(&self, local: &LocalSnapshot, selected: &BundleItem) -> Result<()> {
+    pub(super) fn capture_item(&self, item: &SyncItem) -> Result<LocalSnapshot> {
+        let (content, revision, updated_at) = match item.kind {
+            SyncKind::AiConfig => match self.store.sync_export()? {
+                Some((yaml, revision, time)) => {
+                    (Zeroizing::new(yaml.as_bytes().to_vec()), revision, time)
+                }
+                None => {
+                    return Ok(LocalSnapshot {
+                        item: item.clone(),
+                        data: None,
+                        revision: "missing".into(),
+                    });
+                }
+            },
+            SyncKind::File => {
+                let path =
+                    validate_file_path(item.path.as_deref().ok_or_else(|| err("SYNC_PATH"))?)?;
+                let before = fs::metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .map_err(|_| err("IO"))?;
+                let content = Zeroizing::new(read_bounded(&path)?.ok_or_else(|| err("SYNC_PATH"))?);
+                let after = fs::metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .map_err(|_| err("IO"))?;
+                if before != after {
+                    return Err(err("SYNC_LOCAL_CHANGED"));
+                }
+                let revision = hash(&content);
+                (content, revision, DateTime::<Utc>::from(after).to_rfc3339())
+            }
+            SyncKind::Application => {
+                let interface = &item
+                    .application
+                    .as_ref()
+                    .ok_or_else(|| err("SYNC_APPLICATION"))?
+                    .sync_interface;
+                let config = crate::sync_application::fetch(interface)?;
+                let revision = hash(&config.content);
+                (config.content, revision, config.updated_at)
+            }
+        };
+        if content.len() as u64 > MAX_ITEM_BYTES {
+            return Err(err("SYNC_FILE_TOO_LARGE"));
+        }
+        Ok(LocalSnapshot {
+            item: item.clone(),
+            revision,
+            data: Some(BundleItem {
+                id: item.id.clone(),
+                label: item.label.clone(),
+                kind: item.kind.clone(),
+                path: item.path.clone(),
+                updated_at,
+                content: Zeroizing::new(STANDARD.encode(&content)),
+            }),
+        })
+    }
+
+    pub(super) fn apply_remote(&self, local: &LocalSnapshot, selected: &BundleItem) -> Result<()> {
         let content = decode_content(&selected.content)?;
         match local.item.kind {
             SyncKind::AiConfig => {
@@ -422,7 +415,20 @@ impl SyncStore {
     }
 }
 
-fn decode_bundle(secret: &str, envelope: &[u8]) -> Result<BTreeMap<String, BundleItem>> {
+pub(super) fn encode_bundle(secret: &str, items: Vec<BundleItem>) -> Result<String> {
+    let bundle = Bundle {
+        format: "ai-config-manager-sync-bundle-v1".into(),
+        created_at: Utc::now().to_rfc3339(),
+        items,
+    };
+    let plaintext = Zeroizing::new(serde_json::to_vec(&bundle).map_err(|_| err("SYNC_BUNDLE"))?);
+    if plaintext.len() as u64 > MAX_BUNDLE_BYTES {
+        return Err(err("SYNC_FILE_TOO_LARGE"));
+    }
+    encrypt_bundle(secret, &plaintext)
+}
+
+pub(super) fn decode_bundle(secret: &str, envelope: &[u8]) -> Result<BTreeMap<String, BundleItem>> {
     let plaintext = decrypt_bundle(secret, envelope)?;
     let bundle: Bundle = serde_json::from_slice(&plaintext).map_err(|_| err("SYNC_BUNDLE"))?;
     if bundle.format != "ai-config-manager-sync-bundle-v1" {
@@ -501,7 +507,7 @@ fn push_remote(
             .map(str::to_string),
     })
 }
-fn timestamp(value: &str) -> Result<DateTime<chrono::FixedOffset>> {
+pub(super) fn timestamp(value: &str) -> Result<DateTime<chrono::FixedOffset>> {
     if value.len() > 64 {
         return Err(err("SYNC_BUNDLE"));
     }
