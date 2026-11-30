@@ -225,6 +225,9 @@ mod tests {
     use crate::SaveRequest;
     use std::sync::Arc;
 
+    const LOCAL_UPDATED_AT: &str = "2026-01-01T00:00:00+00:00";
+    const ARCHIVE_UPDATED_AT: &str = "2026-01-02T00:00:00+00:00";
+
     struct Secrets;
     impl SyncSecrets for Secrets {
         fn get(&self, _: &str) -> Result<Option<String>> {
@@ -259,23 +262,23 @@ mod tests {
                 expected_revision: "missing".into(),
             })
             .unwrap();
+        set_modified(
+            &store.path,
+            bundle::timestamp(LOCAL_UPDATED_AT).unwrap().into(),
+        )
+        .unwrap();
         let sync = SyncStore::new(dir.path().join("sync.json"), store, Arc::new(Secrets));
         (dir, sync)
     }
 
-    fn github_zip(
-        sync: &SyncStore,
-        created_at: &str,
-        extra: Vec<bundle::BundleItem>,
-        nested: bool,
-    ) -> Vec<u8> {
+    fn github_zip(sync: &SyncStore, extra: Vec<bundle::BundleItem>, nested: bool) -> Vec<u8> {
         let mut items = Vec::new();
         for local in sync.view().items.iter().filter(|item| item.enabled) {
             let Some(mut snapshot) = sync.capture_item(local).unwrap().data else {
                 continue;
             };
             snapshot.path = None;
-            snapshot.updated_at = created_at.into();
+            snapshot.updated_at = ARCHIVE_UPDATED_AT.into();
             let decoded = STANDARD.decode(snapshot.content.as_bytes()).unwrap();
             let content = match snapshot.kind {
                 SyncKind::AiConfig => String::from_utf8(decoded)
@@ -324,13 +327,7 @@ mod tests {
             .read_to_string(&mut encrypted)
             .unwrap();
         assert!(!encrypted.contains("synthetic-key"));
-        let old = sync
-            .capture_item(&sync.view().items[0])
-            .unwrap()
-            .data
-            .unwrap()
-            .updated_at;
-        let zip = github_zip(&sync, "2999-01-01T00:00:00Z", vec![], true);
+        let zip = github_zip(&sync, vec![], true);
         let result = sync.import_archive(&zip, "test-password").unwrap();
         assert_eq!(result.item_count, 1);
         assert_eq!(result.skipped_count, 0);
@@ -341,9 +338,8 @@ mod tests {
                 .data
                 .unwrap()
                 .updated_at,
-            "2999-01-01T00:00:00+00:00"
+            ARCHIVE_UPDATED_AT
         );
-        assert_ne!(old, "2999-01-01T00:00:00Z");
     }
 
     #[test]
@@ -351,6 +347,7 @@ mod tests {
         let (dir, sync) = setup();
         let file = dir.path().join("preferences.json");
         fs::write(&file, b"local").unwrap();
+        set_modified(&file, bundle::timestamp(LOCAL_UPDATED_AT).unwrap().into()).unwrap();
         sync.add_item(
             Some("Portable preferences".into()),
             file.to_str().unwrap(),
@@ -381,11 +378,11 @@ mod tests {
                 label: format!("{app} settings"),
                 kind: SyncKind::Application,
                 path: None,
-                updated_at: "2999-01-01T00:00:00Z".into(),
+                updated_at: ARCHIVE_UPDATED_AT.into(),
                 content: Zeroizing::new(STANDARD.encode("{}")),
             })
             .to_vec();
-        let bytes = github_zip(&sync, "2999-01-01T00:00:00Z", extra, false);
+        let bytes = github_zip(&sync, extra, false);
         let result = sync.import_archive(&bytes, "test-password").unwrap();
         assert_eq!(result.item_count, 2);
         assert_eq!(result.skipped_count, 2);
@@ -396,7 +393,7 @@ mod tests {
     fn invalid_password_duplicate_snapshot_and_traversal_are_rejected_without_changes() {
         let (_dir, sync) = setup();
         let before = sync.store.load().unwrap().revision;
-        let zip = github_zip(&sync, "2999-01-01T00:00:00Z", vec![], true);
+        let zip = github_zip(&sync, vec![], true);
         assert_eq!(
             sync.import_archive(&zip, "bad-password").unwrap_err().code,
             "SYNC_DECRYPT"

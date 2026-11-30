@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "ai-config-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ai-config-core",
  "serde",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "ai-config-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "ai-config-manager"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ai-config-core",
  "serde",
