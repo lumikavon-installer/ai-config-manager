@@ -28,9 +28,9 @@ type Listener = std::os::unix::net::UnixListener;
 #[cfg(windows)]
 type Listener = uds_windows::UnixListener;
 #[cfg(unix)]
-type Stream = std::os::unix::net::UnixStream;
+pub type Stream = std::os::unix::net::UnixStream;
 #[cfg(windows)]
-type Stream = uds_windows::UnixStream;
+pub type Stream = uds_windows::UnixStream;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentPaths {
@@ -382,14 +382,7 @@ pub fn write_token(path: &Path, token: &str) -> Result<()> {
     if token.len() != TOKEN_CHARS || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(err("AGENT_TOKEN"));
     }
-    let parent = path.parent().ok_or_else(|| err("UNSAFE_PATH"))?;
-    safe_ancestors(parent)?;
-    fs::create_dir_all(parent).map_err(|_| err("IO"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|_| err("IO"))?;
-    }
+    prepare_parent(path)?;
     safe_file(path)?;
     let mut file = platform::open_private(path, false)?;
     file.set_len(0).map_err(|_| err("IO"))?;
@@ -412,8 +405,8 @@ pub fn read_token(path: &Path) -> Result<String> {
     Ok(token)
 }
 
-pub fn bind(socket: &Path) -> Result<Listener> {
-    let parent = socket.parent().ok_or_else(|| err("UNSAFE_PATH"))?;
+fn prepare_parent(path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| err("UNSAFE_PATH"))?;
     safe_ancestors(parent)?;
     fs::create_dir_all(parent).map_err(|_| err("IO"))?;
     #[cfg(unix)]
@@ -421,6 +414,27 @@ pub fn bind(socket: &Path) -> Result<Listener> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|_| err("IO"))?;
     }
+    Ok(())
+}
+
+/// Hold this lease from before binding until after the listener and token are retired.
+pub fn lock_server(socket: &Path) -> Result<File> {
+    let lock = socket.with_extension("lock");
+    prepare_parent(&lock)?;
+    safe_file(&lock)?;
+    let lease = platform::open_private(&lock, false)?;
+    FileExt::try_lock_exclusive(&lease).map_err(|error| {
+        if lock_is_contended(&error) {
+            err("AGENT_IN_USE")
+        } else {
+            err("IO")
+        }
+    })?;
+    Ok(lease)
+}
+
+pub fn bind(socket: &Path) -> Result<Listener> {
+    prepare_parent(socket)?;
     match fs::symlink_metadata(socket) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(err("UNSAFE_PATH"));

@@ -17,6 +17,8 @@ pub type Result<T> = std::result::Result<T, String>;
 pub trait ConfigAdapter: Send + Sync + 'static {
     fn read(&self) -> Result<serde_json::Value>;
     fn apply(&self, value: serde_json::Value, expected_sha256: &str) -> Result<()>;
+    fn initial_modified_at(&self, value: &serde_json::Value) -> Result<Option<std::time::SystemTime>>;
+    fn imported_digest(&self, value: &serde_json::Value) -> Result<Option<String>>;
 }
 pub struct SyncOptions {
     pub app_id: String,
@@ -47,12 +49,16 @@ application's existing settings transaction and refreshes native/runtime/UI stat
 The callback is private AF_UNIX HTTP GET/PUT `/config`, with the existing manager
 base64/timestamp/digest envelope and 1 MiB decoded limit.
 
-The bridge persists digest/timestamp metadata, never a second configuration copy.
-Initial unversioned defaults use an epoch timestamp so they cannot supersede an
-existing remote configuration. Call `local_changed` after a successful user save;
-the bridge also observes changes periodically. Incoming timestamps are retained,
-including after restart, to prevent echo uploads. A lost write reply is never
-retried as an unguarded local mutation.
+The bridge persists digest and timestamp metadata. On first use, defaults use
+the Unix epoch. Adapters can provide the saved edit time through
+`initial_modified_at` for first use and for changes made while the app was
+closed. A recovered edit advances the last known version by at least one
+nanosecond. Without a reliable source time it advances by just that amount.
+Both trait methods default to `Ok(None)`. Supply `imported_digest` when the
+adapter can predict the digest of the committed portable export. This lets the
+journal recover the exact incoming timestamp and assign a new timestamp to a
+subsequent edit. Call `local_changed` after a successful user save. The bridge
+also observes changes periodically.
 
 Startup registration retries while the manager is unavailable. Re-registration
 preserves manager-owned enabled/automatic choices and does not reset deadlines.

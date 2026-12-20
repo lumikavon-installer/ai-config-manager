@@ -195,12 +195,40 @@ impl Settings {
         settings["portable"] = portable;
         fs::write(&self.path, serde_json::to_vec(&settings).unwrap()).unwrap();
     }
+
+    fn save_at(&self, portable: Value, modified: &str) {
+        self.save(portable);
+        let modified = chrono::DateTime::parse_from_rfc3339(modified)
+            .unwrap()
+            .into();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+    }
 }
 
 impl ConfigAdapter for Settings {
     fn read(&self) -> Result<Value> {
         let _lock = self.mutation.lock().unwrap();
         Ok(self.settings()["portable"].clone())
+    }
+
+    fn initial_modified_at(&self, value: &Value) -> Result<Option<SystemTime>> {
+        if value == &json!({"theme": "system"}) {
+            return Ok(None);
+        }
+        fs::metadata(&self.path)
+            .unwrap()
+            .modified()
+            .map(Some)
+            .map_err(|_| err("SYNC_CONFIG"))
+    }
+
+    fn imported_digest(&self, value: &Value) -> Result<Option<String>> {
+        digest(value).map(Some)
     }
     fn apply(&self, value: Value, expected: &str) -> Result<()> {
         let _lock = self.mutation.lock().unwrap();
@@ -303,6 +331,7 @@ fn git_roundtrip_manager_and_application_manual_sync_auto_selection_and_no_echo(
     other_handle.local_changed().unwrap();
     b.save(json!({"theme":"light"}));
     b_handle.local_changed().unwrap();
+    assert_eq!(b_handle.status().unwrap()["pending"], true);
     let changed_stamp = get(&b_handle)["updated_at"].clone();
     assert!(
         chrono::DateTime::parse_from_rfc3339(changed_stamp.as_str().unwrap()).unwrap()
@@ -319,6 +348,7 @@ fn git_roundtrip_manager_and_application_manual_sync_auto_selection_and_no_echo(
     // Manual application sync still works with automatic participation off.
     b_handle.sync_now().unwrap();
     record(&second.view(), 1, 0);
+    assert_eq!(b_handle.status().unwrap()["pending"], false);
     first.request(AgentOp::SyncRun);
     assert_eq!(a.read().unwrap()["theme"], "light");
     assert_eq!(get(&a_handle)["updated_at"], changed_stamp);
@@ -369,6 +399,93 @@ fn git_roundtrip_manager_and_application_manual_sync_auto_selection_and_no_echo(
     stop(other_handle);
     stop(b_handle);
     stop(a_handle);
+}
+
+#[test]
+fn first_contact_compares_saved_mtime_and_adopts_the_remote_stamp_for_equal_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = bare(root.path());
+    let first = Manager::new(&root.path().join("manager-a"));
+    let second = Manager::new(&root.path().join("manager-b"));
+    first.configure(&remote);
+    second.configure(&remote);
+    let a_dir = root.path().join("device-a");
+    let b_dir = root.path().join("device-b");
+    let a = Settings::new(&a_dir, "a-only");
+    let b = Settings::new(&b_dir, "b-only");
+    a.save_at(json!({"theme": "dark"}), "2025-01-01T00:00:00Z");
+    b.save_at(json!({"theme": "dark"}), "2024-01-01T00:00:00Z");
+    let a_handle = first.app(&a_dir, "editor", a.clone());
+    let b_handle = second.app(&b_dir, "editor", b.clone());
+    assert_eq!(get(&a_handle)["updated_at"], "2025-01-01T00:00:00+00:00");
+    assert_eq!(get(&b_handle)["updated_at"], "2024-01-01T00:00:00+00:00");
+    a_handle.sync_now().unwrap();
+    let original_head = head(&remote);
+    b_handle.sync_now().unwrap();
+    assert_eq!(get(&b_handle)["updated_at"], get(&a_handle)["updated_at"]);
+    assert_eq!(head(&remote), original_head);
+    assert_eq!(b_handle.status().unwrap()["pending"], false);
+    stop(b_handle);
+
+    let older_dir = root.path().join("older");
+    let older = Settings::new(&older_dir, "older-only");
+    older.save_at(json!({"theme": "older-edit"}), "2024-01-01T00:00:00Z");
+    let older_handle = second.app(&older_dir, "editor", older.clone());
+    older_handle.sync_now().unwrap();
+    assert_eq!(older.read().unwrap(), a.read().unwrap());
+    assert_eq!(head(&remote), original_head);
+    stop(older_handle);
+
+    let newer_dir = root.path().join("newer");
+    let newer = Settings::new(&newer_dir, "newer-only");
+    newer.save_at(json!({"theme": "newer-edit"}), "2025-06-01T00:00:00Z");
+    let newer_handle = second.app(&newer_dir, "editor", newer.clone());
+    newer_handle.sync_now().unwrap();
+    a_handle.sync_now().unwrap();
+    assert_eq!(a.read().unwrap(), newer.read().unwrap());
+    assert_eq!(get(&a_handle)["updated_at"], "2025-06-01T00:00:00+00:00");
+    stop(a_handle);
+    stop(newer_handle);
+}
+
+#[test]
+fn restart_uses_saved_offline_edit_time_and_keeps_the_winning_remote_version() {
+    let root = tempfile::tempdir().unwrap();
+    let settings = Settings::new(root.path(), "local-only");
+    let start = || {
+        start_at(
+            options(root.path()),
+            settings.clone(),
+            None,
+            OBSERVE_INTERVAL,
+        )
+        .unwrap()
+    };
+    stop(start());
+    let edited = json!({"theme": "offline"});
+    settings.save_at(edited.clone(), "2025-01-01T00:00:00Z");
+
+    let handle = start();
+    assert_eq!(get(&handle)["updated_at"], "2025-01-01T00:00:00+00:00");
+    let remote = json!({"theme": "remote"});
+    assert_eq!(
+        put(&handle, &remote, &digest(&edited).unwrap(), REMOTE_TIME).0,
+        200
+    );
+    stop(handle);
+
+    let handle = start();
+    assert_eq!(get(&handle)["updated_at"], REMOTE_TIME);
+    stop(handle);
+    settings.save_at(edited, "2025-01-01T00:00:00Z");
+    let handle = start();
+    let remote_time = state::instant(REMOTE_TIME).unwrap();
+    let recovered = get(&handle);
+    assert_eq!(
+        state::instant(recovered["updated_at"].as_str().unwrap()).unwrap(),
+        remote_time + chrono::Duration::nanoseconds(1)
+    );
+    stop(handle);
 }
 
 #[test]
@@ -440,27 +557,39 @@ fn application_results_ignore_other_app_failures_but_manager_busy_is_global() {
     let mut view = manager.view();
     view["running"] = json!(true);
     assert_eq!(a.0.shared.accept_view(&view).unwrap()["running"], true);
+    assert_eq!(
+        a.0.shared.accept_view(&view).unwrap()["application_running"],
+        false
+    );
+    view["active_application_ids"] = json!(["app:first:preferences"]);
+    assert_eq!(
+        a.0.shared.accept_view(&view).unwrap()["application_running"],
+        true
+    );
     // A manager-wide failure remains relevant to both enabled applications.
     let reply = agent::request_at(&manager.paths.socket, TOKEN, AgentOp::SyncRun).unwrap();
     assert_eq!(reply.error.as_ref().unwrap().code, "SYNC_NOT_CONFIGURED");
     assert_eq!(a.status().unwrap()["error_code"], "SYNC_NOT_CONFIGURED");
     assert_eq!(a.status().unwrap()["last_synced_at"], succeeded_at);
     let mut unknown_error = manager.view();
-    unknown_error["records"][0]["error_code"] = json!("private-os-error-and-path");
+    unknown_error["application_results"]["app:first:preferences"]["error_code"] =
+        json!("private-os-error-and-path");
     assert_eq!(
         a.0.shared.accept_view(&unknown_error).unwrap()["error_code"],
         "SYNC_FAILED"
     );
-    // Pruned records do not resurrect an unrelated global failure. Managers
-    // predating the records field retain the documented global fallback.
+    // Pruning history does not remove the latest per-item result.
     unknown_error["records"] = json!([]);
     let pruned = a.0.shared.accept_view(&unknown_error).unwrap();
-    assert!(pruned["error_code"].is_null());
-    assert!(pruned["last_synced_at"].is_null());
-    unknown_error.as_object_mut().unwrap().remove("records");
+    assert_eq!(pruned["error_code"], "SYNC_FAILED");
+    assert_eq!(pruned["last_synced_at"], succeeded_at);
+    unknown_error
+        .as_object_mut()
+        .unwrap()
+        .remove("application_results");
     let legacy = a.0.shared.accept_view(&unknown_error).unwrap();
-    assert_eq!(legacy["error_code"], "SYNC_FAILED");
-    assert!(legacy["last_synced_at"].is_string());
+    assert!(legacy["error_code"].is_null());
+    assert!(legacy["last_synced_at"].is_null());
     stop(b);
     stop(a);
 }

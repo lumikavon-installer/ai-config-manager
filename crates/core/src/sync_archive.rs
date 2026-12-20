@@ -159,7 +159,7 @@ impl SyncStore {
 
 fn archive_bundle(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|_| err("SYNC_ARCHIVE"))?;
-    if archive.len() == 0 || archive.len() > 10_000 {
+    if archive.is_empty() || archive.len() > 10_000 {
         return Err(err("SYNC_ARCHIVE"));
     }
     let mut selected = None;

@@ -50,35 +50,44 @@ comes from filesystem permissions; the manager token is sent only to the
 manager's newline JSON socket protocol. Callback responses use
 `Cache-Control: no-store`.
 
-The bridge stores only digest/timestamp metadata. First unversioned settings use
-the Unix epoch. Actual local changes receive a strictly newer timestamp; an
-unchanged `local_changed()` call does not create a version. Incoming timestamps
-are retained exactly. Before an incoming apply, the bridge atomically persists
-a pending digest/timestamp. A restart resolves this journal from the adapter's
-current export. A post-commit metadata failure therefore retains the remote
-timestamp, including when the write reply was lost. Ambiguous adapter failures
-retain the incoming timestamp conservatively; explicit CAS conflicts clear the
-pending import. No application configuration body is persisted by the bridge.
+The bridge stores only digest and timestamp metadata. On first use, defaults
+use the Unix epoch. `ConfigAdapter::initial_modified_at` can supply the saved
+mtime of the portable export. Future mtimes are capped on first use. When the
+export changed while the app was closed, the bridge advances the last version
+by one nanosecond or uses the source mtime if it is later and no later than the
+current time. An unchanged `local_changed()` call leaves the version intact.
+
+Incoming timestamps are retained exactly. Older incoming timestamps and stale
+digests are rejected. Before applying, the bridge persists a pending digest
+and timestamp. `ConfigAdapter::imported_digest` can predict the exported digest
+of the incoming value. The bridge then records the exact committed import and
+gives a subsequent local edit a new timestamp, including during journal
+recovery. Adapters that leave this method at its default keep the original
+read-after-apply recovery for unknown normalization. A definite CAS conflict
+clears the pending import.
 
 Startup succeeds while the manager is absent. A worker observes local changes
-and checks registration every 30 seconds. Registration preserves the existing
+and checks registration every five seconds. Registration preserves the existing
 enabled flag; the manager preserves automatic participation. Matching
 registrations are not rewritten. This worker does not initiate automatic sync
 runs: the manager owns scheduling. Callback serving runs on an independent
 thread so a manager request can call back while `sync_now()` waits.
 
-`status()`, `sync_now()`, `set_enabled(bool)`, and `set_auto_sync(bool)` return
+`status()`, `cached_status()`, `sync_now()`, `set_enabled(bool)`, and `set_auto_sync(bool)` return
 the same sanitized JSON shape:
 
 ```json
 {
+  "connected": true,
   "registered": true,
   "enabled": true,
   "auto_sync": true,
   "manager_auto_sync": true,
   "last_synced_at": "2026-01-12T08:09:10Z",
   "error_code": null,
-  "running": false
+  "running": false,
+  "application_running": false,
+  "pending": false
 }
 ```
 
@@ -87,19 +96,23 @@ app/config pair. `set_auto_sync` changes participation for all registered config
 of the application; `set_enabled` changes this item. `sync_now` sends
 `sync_run_application { app_id }`. `set_auto_sync` sends
 `sync_set_application_auto_sync { app_id, enabled }`. Global policy still gates
-automatic scheduling. `running` is the manager's global busy state.
-`last_synced_at` and the latest result use records for this application or an
-applicable manager-wide run; another application's manual result is ignored.
-Scheduled records are considered only while this item is enabled for automatic
-sync. Run completion does not prove every item succeeded: per-item deferred
-errors are filtered to this registration and take precedence. Older managers
-without records fall back to global status. Fixed manager error codes, including
+automatic scheduling. `running` is the manager's global busy state and
+`application_running` reports whether the active attempt includes this item.
+The manager keeps the latest result and last successful version for each item.
+`pending` is true when a local edit has no confirmed version, the versions
+differ, or the bridge cannot read the local version while preparing the status.
+With an older manager, the bridge estimates pending state from the start of the
+last successful application run, or its completion time if the start time is
+absent. It also uses per-item deferred errors. A legacy manager-wide record does
+not confirm item success.
+Fixed manager error codes, including
 `SYNC_DISABLED` and `SYNC_NOT_CONFIGURED`, are preserved; unknown errors become
 `SYNC_FAILED`. No full manager view, repository location, callback path,
 configuration, token, arbitrary error message, or OS error reaches these results.
 
 `status()` reports manager failures in `error_code` and retains the last known
-choices. Before a first successful manager read these choices are false.
+choices. `connected` indicates a successful manager connection. Before a first
+successful manager read the choices are false.
 Explicit control methods return fixed error codes on failure. A failed sync
 reply can represent an uncertain completed operation and is not retried
 automatically. Manager requests have a 1-second connect bound, 20-second normal

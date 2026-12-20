@@ -57,8 +57,14 @@ fn http_status(
 ) -> Value {
     use std::io::{BufRead, BufReader};
     let mut stream = UnixStream::connect(socket).unwrap();
+    // A Windows local Git permission probe launches several subprocesses.
+    let deadline = if cfg!(windows) && path == "/sync/test" {
+        150
+    } else {
+        30
+    };
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .set_read_timeout(Some(Duration::from_secs(deadline)))
         .unwrap();
     let body = body.to_string();
     write!(stream, "{method} {path} HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
@@ -273,7 +279,7 @@ fn json_and_rest_share_authenticated_sync_registration_and_state() {
     assert_eq!(saved_git["data"]["git_branch"], "settings/device");
     assert_eq!(saved_git["data"]["token_present"], false);
     assert_eq!(saved_git["data"]["encryption_secret_present"], true);
-    let deadline = &saved_git["data"]["next_sync_at"];
+    let configured_deadline = &saved_git["data"]["next_sync_at"];
 
     let before = std::fs::read(&sync_path).unwrap();
     for op in [
@@ -391,6 +397,10 @@ fn json_and_rest_share_authenticated_sync_registration_and_state() {
     assert_eq!(shared["items"][1]["auto_sync"], false);
     assert_eq!(shared["items"][2]["auto_sync"], false);
     assert_eq!(shared["items"][3]["auto_sync"], true);
+    let deadline = &shared["next_sync_at"];
+    let time =
+        |value: &Value| chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).unwrap();
+    assert!(time(deadline) < time(configured_deadline));
     let reregistered = http(
         &socket,
         &token,

@@ -225,6 +225,13 @@ pub struct SyncRecord {
     pub remote_sha: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApplicationSyncResult {
+    pub updated_at: Option<String>,
+    pub last_synced_at: Option<String>,
+    pub error_code: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncState {
@@ -278,6 +285,10 @@ pub struct SyncView {
     pub policy: SyncPolicy,
     pub next_sync_at: Option<String>,
     pub records: Vec<SyncRecord>,
+    #[serde(default)]
+    pub application_results: BTreeMap<String, ApplicationSyncResult>,
+    #[serde(default)]
+    pub active_application_ids: Vec<String>,
     /// Enabled items that could not be read or updated on this attempt. Their
     /// remote copy is retained and the next attempt retries them.
     pub deferred: Vec<DeferredItem>,
@@ -303,6 +314,8 @@ struct SyncConfig {
     next_sync_at: Option<String>,
     #[serde(default)]
     records: Vec<SyncRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    application_results: BTreeMap<String, ApplicationSyncResult>,
     #[serde(default)]
     active_record: Option<SyncRecord>,
     #[serde(default)]
@@ -407,6 +420,7 @@ impl SyncStore {
                 policy: SyncPolicy::default(),
                 next_sync_at: None,
                 records: vec![],
+                application_results: BTreeMap::new(),
                 active_record: None,
                 deferred: vec![],
                 retry_attempts: 0,
@@ -448,6 +462,23 @@ impl SyncStore {
             };
             (token_present, encryption_secret_present)
         };
+        let active_application_ids = config
+            .active_record
+            .as_ref()
+            .into_iter()
+            .flat_map(|record| {
+                config.items.iter().filter(move |item| {
+                    item.kind == SyncKind::Application
+                        && item.enabled
+                        && (record.trigger != SyncTrigger::Scheduled || item.auto_sync)
+                        && record
+                            .app_id
+                            .as_ref()
+                            .is_none_or(|app_id| belongs_to_application(item, app_id))
+                })
+            })
+            .map(|item| item.id.clone())
+            .collect();
         SyncView {
             provider: config.provider,
             git_branch: config.git_branch,
@@ -461,6 +492,8 @@ impl SyncStore {
             policy: config.policy,
             next_sync_at: config.next_sync_at,
             records: config.records,
+            application_results: config.application_results,
+            active_application_ids,
             deferred: config.deferred,
         }
     }
@@ -517,6 +550,7 @@ impl SyncStore {
         if next.repo != repo || next.provider != provider || next.git_branch != git_branch {
             next.status = SyncStatus::default();
             next.deferred.clear();
+            next.application_results.clear();
             next.retry_attempts = 0;
             next.next_sync_at = next_deadline(&next.policy, chrono::Utc::now());
         }
@@ -718,6 +752,7 @@ impl SyncStore {
         let mut next = state.clone();
         next.items.retain(|item| item.id != id);
         next.deferred.retain(|item| item.id != id);
+        next.application_results.remove(id);
         if next.items.len() == before {
             return Err(err("SYNC_ITEM_MISSING"));
         }
@@ -773,6 +808,7 @@ impl SyncStore {
         };
         let mut state = self.lock_state()?;
         let mut next = state.clone();
+        let schedule_registration;
         if let Some(existing) = next
             .items
             .iter_mut()
@@ -785,11 +821,26 @@ impl SyncStore {
                 drop(state);
                 return Ok(self.view());
             }
+            schedule_registration = item.enabled
+                && item.auto_sync
+                && next.deferred.iter().any(|entry| entry.id == item_id);
             *existing = item;
         } else {
+            schedule_registration = item.enabled && item.auto_sync;
             next.items.push(item);
         }
         next.deferred.retain(|deferred| deferred.id != item_id);
+        if schedule_registration && next.policy.auto_sync_enabled && !next.repo.is_empty() {
+            let deadline = chrono::Utc::now() + chrono::Duration::seconds(2);
+            if next
+                .next_sync_at
+                .as_deref()
+                .and_then(|time| bundle::timestamp(time).ok())
+                .is_some_and(|scheduled| scheduled > deadline)
+            {
+                next.next_sync_at = Some(deadline.to_rfc3339());
+            }
+        }
         self.save_locked(&next)?;
         *state = next;
         drop(state);
@@ -1055,8 +1106,8 @@ impl SyncStore {
         // result for its own manual run; only retryable entries go to `deferred`.
         // Attribution is exact only for application-scoped runs.
         let manual_failure = if app_id.is_some() {
-            result.as_ref().ok().and_then(|deferred| {
-                deferred.iter().find(|entry| {
+            result.as_ref().ok().and_then(|outcome| {
+                outcome.deferred.iter().find(|entry| {
                     items
                         .iter()
                         .any(|item| item.id == entry.id && !item.auto_sync)
@@ -1082,12 +1133,13 @@ impl SyncStore {
                 state.records.insert(0, record);
             }
             match &result {
-                Ok(deferred) => {
+                Ok(outcome) => {
                     state
                         .deferred
                         .retain(|entry| !items.iter().any(|item| item.id == entry.id));
                     state.deferred.extend(
-                        deferred
+                        outcome
+                            .deferred
                             .iter()
                             .filter(|entry| {
                                 items
@@ -1096,8 +1148,35 @@ impl SyncStore {
                             })
                             .cloned(),
                     );
+                    for (id, updated_at) in &outcome.application_versions {
+                        state.application_results.insert(
+                            id.clone(),
+                            ApplicationSyncResult {
+                                updated_at: Some(updated_at.clone()),
+                                last_synced_at: Some(completed.to_rfc3339()),
+                                error_code: None,
+                            },
+                        );
+                    }
+                    for issue in &outcome.deferred {
+                        state
+                            .application_results
+                            .entry(issue.id.clone())
+                            .or_default()
+                            .error_code = Some(issue.reason.clone());
+                    }
                 }
                 Err(error) => {
+                    for item in items
+                        .iter()
+                        .filter(|item| item.kind == SyncKind::Application)
+                    {
+                        state
+                            .application_results
+                            .entry(item.id.clone())
+                            .or_default()
+                            .error_code = Some(error.code.clone());
+                    }
                     if error.code == "SYNC_NOT_CONFIGURED" {
                         state
                             .deferred
@@ -1136,7 +1215,7 @@ impl SyncStore {
         self.running.store(false, Ordering::SeqCst);
         result.map(|_| self.view())
     }
-    fn run_sync_inner(&self, items: &[SyncItem]) -> Result<Vec<DeferredItem>> {
+    fn run_sync_inner(&self, items: &[SyncItem]) -> Result<bundle::SyncResult> {
         self.check_blocked()?;
         let (provider, repo, git_branch) = {
             let state = self.lock_state()?;
@@ -1202,10 +1281,10 @@ impl SyncStore {
             },
             item_count: outcome.item_count,
             remote_path: SYNC_REMOTE_PATH.into(),
-            remote_sha: outcome.remote.sha,
-            remote_url: outcome.remote.url,
+            remote_sha: outcome.remote.sha.clone(),
+            remote_url: outcome.remote.url.clone(),
         });
-        Ok(outcome.deferred)
+        Ok(outcome)
     }
     fn fail_sync<T>(&self, error: Error) -> Result<T> {
         self.set_status(SyncStatus {
@@ -1294,6 +1373,7 @@ fn load_config(path: &Path) -> (SyncConfig, Vec<String>, Option<String>) {
         policy: SyncPolicy::default(),
         next_sync_at: None,
         records: vec![],
+        application_results: BTreeMap::new(),
         active_record: None,
         deferred: vec![],
         retry_attempts: 0,
@@ -1883,6 +1963,12 @@ mod tests {
     #[test]
     fn application_registration_is_stable_idempotent_and_validated() {
         let (_directory, _store, sync) = setup_sync();
+        let later = chrono::Utc::now() + chrono::Duration::minutes(10);
+        {
+            let mut state = sync.lock_state().unwrap();
+            state.repo = "sample-owner/sample-config".into();
+            state.next_sync_at = Some(later.to_rfc3339());
+        }
         let request = ApplicationRegistration {
             app_id: "editor".into(),
             app_name: "My Editor".into(),
@@ -1902,6 +1988,7 @@ mod tests {
         let first = sync.register_application(request.clone()).unwrap();
         assert!(first.items[1].auto_sync);
         let deadline = first.next_sync_at.clone();
+        assert!(bundle::timestamp(deadline.as_deref().unwrap()).unwrap() < later);
         sync.set_item_enabled(&first.items[1].id, false).unwrap();
         sync.set_application_auto_sync("editor", false).unwrap();
         let mut renamed = request.clone();

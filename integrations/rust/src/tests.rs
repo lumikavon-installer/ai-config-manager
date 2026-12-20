@@ -18,6 +18,7 @@ struct Adapter {
     value: Mutex<Value>,
     fail_stage: Mutex<Option<PathBuf>>,
     concurrent_edit: Mutex<Option<Value>>,
+    later_edit: Mutex<Option<Value>>,
     applies: AtomicUsize,
 }
 
@@ -27,6 +28,7 @@ impl Adapter {
             value: Mutex::new(json!({"theme": "system", "nested": {"z": 1, "a": [true]}})),
             fail_stage: Mutex::new(None),
             concurrent_edit: Mutex::new(None),
+            later_edit: Mutex::new(None),
             applies: AtomicUsize::new(0),
         })
     }
@@ -35,6 +37,10 @@ impl Adapter {
 impl ConfigAdapter for Adapter {
     fn read(&self) -> Result<Value> {
         Ok(self.value.lock().unwrap().clone())
+    }
+
+    fn imported_digest(&self, value: &Value) -> Result<Option<String>> {
+        digest(value).map(Some)
     }
 
     fn apply(&self, value: Value, expected: &str) -> Result<()> {
@@ -47,6 +53,9 @@ impl ConfigAdapter for Adapter {
         }
         *current = value;
         self.applies.fetch_add(1, Ordering::Relaxed);
+        if let Some(edit) = self.later_edit.lock().unwrap().take() {
+            *current = edit;
+        }
         if let Some(path) = self.fail_stage.lock().unwrap().take() {
             fs::create_dir(path).unwrap();
         }
@@ -175,6 +184,16 @@ fn real_callback_canonical_json_conflicts_and_restart_preserve_remote_time() {
         409
     );
     assert_eq!(adapter.applies.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        put(
+            &handle,
+            &json!({"theme":"old"}),
+            &digest(&remote).unwrap(),
+            "2026-01-01T00:00:00Z"
+        )
+        .0,
+        409
+    );
     stop(handle);
 
     let handle = start_test(root.path(), adapter.clone());
@@ -190,6 +209,29 @@ fn real_callback_canonical_json_conflicts_and_restart_preserve_remote_time() {
     );
     handle.local_changed().unwrap();
     assert_eq!(get(&handle)["updated_at"], local_time);
+    stop(handle);
+}
+
+#[test]
+fn offline_edit_without_source_time_advances_only_one_tick() {
+    let root = tempfile::tempdir().unwrap();
+    let adapter = Adapter::new();
+    let handle = start_test(root.path(), adapter.clone());
+    stop(handle);
+
+    let edited = json!({"theme": "offline"});
+    *adapter.value.lock().unwrap() = edited.clone();
+    let handle = start_test(root.path(), adapter.clone());
+    assert_eq!(
+        get(&handle)["updated_at"],
+        "1970-01-01T00:00:00.000000001+00:00"
+    );
+    let remote = json!({"theme": "remote"});
+    assert_eq!(
+        put(&handle, &remote, &digest(&edited).unwrap(), REMOTE_TIME).0,
+        200
+    );
+    assert_eq!(get(&handle)["updated_at"], REMOTE_TIME);
     stop(handle);
 }
 
@@ -243,7 +285,34 @@ fn adapter_cas_catches_edit_between_bridge_snapshot_and_apply() {
     stop(handle);
 }
 
+#[test]
+fn edit_after_a_committed_import_gets_a_new_local_timestamp() {
+    let root = tempfile::tempdir().unwrap();
+    let adapter = Adapter::new();
+    let handle = start_test(root.path(), adapter.clone());
+    let expected = digest(&adapter.read().unwrap()).unwrap();
+    *adapter.later_edit.lock().unwrap() = Some(json!({"theme": "later-local-edit"}));
+    assert_eq!(
+        put(&handle, &json!({"theme": "remote"}), &expected, REMOTE_TIME).0,
+        200
+    );
+    assert_eq!(
+        adapter.read().unwrap(),
+        json!({"theme": "later-local-edit"})
+    );
+    let changed = get(&handle);
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(changed["updated_at"].as_str().unwrap()).unwrap()
+            > chrono::DateTime::parse_from_rfc3339(REMOTE_TIME).unwrap()
+    );
+    stop(handle);
+    let handle = start_test(root.path(), adapter);
+    assert_eq!(get(&handle), changed);
+    stop(handle);
+}
+
 struct MockManager {
+    socket: PathBuf,
     stop: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
     registrations: Arc<AtomicUsize>,
@@ -287,6 +356,7 @@ impl MockManager {
                     }
                     Err(error) => panic!("mock manager accept failed: {error}"),
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
@@ -361,6 +431,7 @@ impl MockManager {
             }
         });
         Self {
+            socket: paths.socket,
             stop,
             server: Some(server),
             registrations,
@@ -373,6 +444,7 @@ impl Drop for MockManager {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.server.take().unwrap().join().unwrap();
+        fs::remove_file(&self.socket).unwrap();
     }
 }
 
@@ -389,9 +461,9 @@ fn offline_start_retries_registration_preserves_choices_and_manual_callback_cann
     assert_eq!(
         status,
         json!({
-            "registered": true, "enabled": false, "auto_sync": false,
+            "connected": true, "registered": true, "enabled": false, "auto_sync": false,
             "manager_auto_sync": false, "last_synced_at": REMOTE_TIME,
-            "error_code": null, "running": false,
+            "error_code": null, "running": false, "application_running": false, "pending": false,
         })
     );
     assert_eq!(handle.status().unwrap(), status);
@@ -423,6 +495,61 @@ fn offline_start_retries_registration_preserves_choices_and_manual_callback_cann
 
     fs::write(paths(root.path()).token, "f".repeat(64)).unwrap();
     eventually(|| handle.0.shared.cached_status().unwrap()["error_code"] == "UNAUTHORIZED");
+    drop(manager);
+    eventually(|| {
+        let status = handle.0.shared.cached_status().unwrap();
+        status["connected"] == false && status["error_code"] == "AGENT_UNAVAILABLE"
+    });
+    let replacement = MockManager::start(root.path());
+    eventually(|| replacement.registrations.load(Ordering::Relaxed) == 1);
+    eventually(|| handle.0.shared.cached_status().unwrap()["connected"] == true);
+    assert_eq!(handle.status().unwrap()["registered"], true);
+    stop(handle);
+}
+
+#[test]
+fn pending_requires_a_readable_version_and_a_sync_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let adapter = Adapter::new();
+    let handle = start_at(
+        options(root.path()),
+        adapter.clone(),
+        None,
+        OBSERVE_INTERVAL,
+    )
+    .unwrap();
+    let shared = &handle.0.shared;
+    eventually(|| handle.status().unwrap()["pending"] == false);
+    *adapter.value.lock().unwrap() = json!({"theme":"changed"});
+    handle.local_changed().unwrap();
+    assert_eq!(handle.status().unwrap()["pending"], true);
+
+    let id = "app:test-app:preferences";
+    let mut view = json!({
+        "items": [{"id": id, "kind": "application", "application": {
+            "app_id": "test-app", "config_id": "preferences"
+        }}],
+        "policy": {}, "application_results": {},
+    });
+    assert_eq!(shared.accept_view(&view).unwrap()["pending"], true);
+    view["application_results"][id] = json!({"error_code": "SYNC_FAILED"});
+    assert_eq!(shared.accept_view(&view).unwrap()["pending"], true);
+    view["application_results"][id]["updated_at"] = get(&handle)["updated_at"].clone();
+    assert_eq!(shared.accept_view(&view).unwrap()["pending"], false);
+    {
+        let _state = shared.state.lock().unwrap();
+        assert_eq!(shared.accept_view(&view).unwrap()["pending"], true);
+        assert_eq!(shared.cached_status().unwrap()["pending"], true);
+    }
+    assert_eq!(shared.cached_status().unwrap()["pending"], false);
+
+    view.as_object_mut().unwrap().remove("application_results");
+    view["records"] = json!([{"state": "success", "completed_at": get(&handle)["updated_at"]}]);
+    assert_eq!(shared.accept_view(&view).unwrap()["pending"], true);
+    view["records"][0]["app_id"] = json!("test-app");
+    assert_eq!(shared.accept_view(&view).unwrap()["pending"], false);
+    view["records"][0]["started_at"] = json!(state::EPOCH);
+    assert_eq!(shared.accept_view(&view).unwrap()["pending"], true);
     stop(handle);
 }
 

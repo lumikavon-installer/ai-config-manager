@@ -40,6 +40,7 @@ pub(super) struct SyncResult {
     pub uploaded_count: usize,
     pub downloaded_count: usize,
     pub conflict_count: usize,
+    pub application_versions: BTreeMap<String, String>,
     /// Items whose local side could not be read or updated. Their remote copy is
     /// kept and the next attempt retries them.
     pub deferred: Vec<DeferredItem>,
@@ -91,35 +92,58 @@ impl SyncStore {
             let mut downloads = Vec::new();
             let mut uploaded = 0;
             let mut conflicts = 0;
+            let mut application_versions = BTreeMap::new();
             for snapshot in &local {
                 let old = previous.get(&snapshot.item.id);
                 if old.is_some_and(|old| old.kind != snapshot.item.kind) {
                     return Err(err("SYNC_BUNDLE"));
                 }
-                match (snapshot.data.as_ref(), old) {
+                let application = snapshot.item.kind == SyncKind::Application;
+                let selected = match (snapshot.data.as_ref(), old) {
                     (Some(new), Some(old)) => {
                         let differs = new.content != old.content;
                         if differs {
                             conflicts += 1;
                         }
-                        let local_wins =
-                            (timestamp(&new.updated_at)?, hash(new.content.as_bytes()))
-                                >= (timestamp(&old.updated_at)?, hash(old.content.as_bytes()));
+                        let local_time = timestamp(&new.updated_at)?;
+                        let remote_time = timestamp(&old.updated_at)?;
+                        let local_wins = if application
+                            && local_time == remote_time
+                            && (!differs || local_time == DateTime::<Utc>::UNIX_EPOCH)
+                        {
+                            // Keep the published timestamp for identical bytes and
+                            // let an existing remote copy win over unversioned defaults.
+                            false
+                        } else {
+                            (local_time, hash(new.content.as_bytes()))
+                                >= (remote_time, hash(old.content.as_bytes()))
+                        };
                         if local_wins {
                             if differs {
                                 uploaded += 1;
                             }
                             merged.insert(new.id.clone(), new.clone());
-                        } else if differs {
-                            downloads.push((snapshot, old));
+                            Some(new)
+                        } else {
+                            if differs || (application && new.updated_at != old.updated_at) {
+                                downloads.push((snapshot, old));
+                            }
+                            Some(old)
                         }
                     }
                     (Some(new), None) => {
                         uploaded += 1;
                         merged.insert(new.id.clone(), new.clone());
+                        Some(new)
                     }
-                    (None, Some(old)) => downloads.push((snapshot, old)),
-                    (None, None) => {}
+                    (None, Some(old)) => {
+                        downloads.push((snapshot, old));
+                        Some(old)
+                    }
+                    (None, None) => None,
+                };
+                if let Some(selected) = selected.filter(|_| application) {
+                    application_versions.insert(selected.id.clone(), selected.updated_at.clone());
                 }
             }
             if merged.is_empty() {
@@ -134,6 +158,7 @@ impl SyncStore {
                     uploaded_count: 0,
                     downloaded_count: 0,
                     conflict_count: conflicts,
+                    application_versions,
                     deferred,
                 });
             }
@@ -183,6 +208,7 @@ impl SyncStore {
                         );
                     }
                     Err(error) if snapshot.item.kind == SyncKind::Application => {
+                        application_versions.remove(&snapshot.item.id);
                         deferred.push(DeferredItem {
                             id: snapshot.item.id.clone(),
                             label: snapshot.item.label.clone(),
@@ -204,6 +230,7 @@ impl SyncStore {
                 uploaded_count: uploaded,
                 downloaded_count: applied,
                 conflict_count: conflicts,
+                application_versions,
                 deferred,
             });
         }
@@ -816,6 +843,15 @@ mod tests {
 
     #[test]
     fn registered_application_receives_newer_remote_config_with_a_digest_guard() {
+        assert_application_download("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+    }
+
+    #[test]
+    fn unversioned_application_defaults_keep_the_existing_remote_copy() {
+        assert_application_download("1970-01-01T00:00:00Z", "1970-01-01T00:00:00Z");
+    }
+
+    fn assert_application_download(local_time: &'static str, remote_time: &'static str) {
         let (_dir, sync, file, _file_id, listener) = setup();
         let socket = file.with_file_name("application.sock");
         let callback = crate::agent::bind(&socket).unwrap();
@@ -866,7 +902,7 @@ mod tests {
         let deadline = sync.view().next_sync_at;
         let bundle = json!({ "format":"ai-config-manager-sync-bundle-v1", "created_at":"2026-01-02T00:00:00Z", "items":[{
             "id":id, "label":"Editor settings", "kind":"application", "path":null,
-            "updated_at":"2026-01-02T00:00:00Z", "content":STANDARD.encode("new app content")
+            "updated_at":remote_time, "content":STANDARD.encode("new app content")
         }] });
         let encrypted = STANDARD.encode(
             encrypt_bundle("test-sync-secret", &serde_json::to_vec(&bundle).unwrap()).unwrap(),
@@ -906,7 +942,7 @@ mod tests {
                 drop(reader);
                 if index == 0 {
                     assert!(header.starts_with("GET /config "));
-                    let body = json!({"content": STANDARD.encode("old app content"), "updated_at":"2026-01-01T00:00:00Z"}).to_string();
+                    let body = json!({"content": STANDARD.encode("local default"), "updated_at":local_time}).to_string();
                     write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -916,8 +952,8 @@ mod tests {
                 } else {
                     assert!(header.starts_with("PUT /config "));
                     let value: JsonValue = serde_json::from_slice(&body).unwrap();
-                    assert_eq!(value["expected_sha256"], hash(b"old app content"));
-                    assert_eq!(value["updated_at"], "2026-01-02T00:00:00Z");
+                    assert_eq!(value["expected_sha256"], hash(b"local default"));
+                    assert_eq!(value["updated_at"], remote_time);
                     assert_eq!(
                         STANDARD.decode(value["content"].as_str().unwrap()).unwrap(),
                         b"new app content"
@@ -933,6 +969,7 @@ mod tests {
         let result = sync.run_application("editor", SyncTrigger::Agent).unwrap();
         github.join().unwrap();
         application.join().unwrap();
+        assert_eq!(result.records[0].uploaded_count, 0);
         assert_eq!(result.records[0].downloaded_count, 1);
         assert_eq!(result.records[0].item_count, 1);
         assert_eq!(result.records[0].app_id.as_deref(), Some("editor"));

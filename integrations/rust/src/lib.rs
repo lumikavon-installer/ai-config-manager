@@ -12,9 +12,9 @@ use std::{
     fs::File,
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, TryLockError},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -25,6 +25,18 @@ pub type Result<T> = std::result::Result<T, String>;
 pub trait ConfigAdapter: Send + Sync + 'static {
     fn read(&self) -> Result<Value>;
     fn apply(&self, value: Value, expected_sha256: &str) -> Result<()>;
+
+    /// Supply the saved modification time of this portable export on startup.
+    /// Return `None` for defaults or when no reliable edit time can be identified.
+    fn initial_modified_at(&self, _value: &Value) -> Result<Option<SystemTime>> {
+        Ok(None)
+    }
+
+    /// If known, return the digest that `read` will export for this exact import.
+    /// This lets the bridge distinguish a subsequent local edit during recovery.
+    fn imported_digest(&self, _value: &Value) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub struct SyncOptions {
@@ -55,7 +67,7 @@ struct Shared {
     options: SyncOptions,
     adapter: Arc<dyn ConfigAdapter>,
     state: Mutex<state::State>,
-    status: Mutex<Value>,
+    status: Mutex<Status>,
     registration: Mutex<()>,
     socket: PathBuf,
     manager: Option<transport::ManagerPaths>,
@@ -63,8 +75,18 @@ struct Shared {
     _lease: File,
 }
 
+struct Status {
+    view: Value,
+    confirmation: Option<SyncConfirmation>,
+}
+
+enum SyncConfirmation {
+    Version(String),
+    LegacySuccess(chrono::DateTime<chrono::Utc>),
+}
+
 const MAX_CONTENT: usize = 1024 * 1024;
-const OBSERVE_INTERVAL: Duration = Duration::from_secs(30);
+const OBSERVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Start the private callback and retry worker. Manager availability is nonfatal.
 pub fn start(options: SyncOptions, adapter: Arc<dyn ConfigAdapter>) -> Result<SyncHandle> {
@@ -115,11 +137,14 @@ fn start_at(
         options,
         adapter,
         state: Mutex::new(state),
-        status: Mutex::new(json!({
-            "registered": false, "enabled": false, "auto_sync": false,
-            "manager_auto_sync": false, "last_synced_at": null,
-            "error_code": "AGENT_UNAVAILABLE", "running": false,
-        })),
+        status: Mutex::new(Status {
+            view: json!({
+                "connected": false, "registered": false, "enabled": false, "auto_sync": false,
+                "manager_auto_sync": false, "last_synced_at": null,
+                "error_code": "AGENT_UNAVAILABLE", "running": false, "application_running": false,
+            }),
+            confirmation: None,
+        }),
         registration: Mutex::new(()),
         socket: socket_guard.path.clone(),
         manager,
@@ -151,6 +176,11 @@ fn start_at(
 }
 
 impl SyncHandle {
+    /// Return the state last observed by the background worker without socket I/O.
+    pub fn cached_status(&self) -> Result<Value> {
+        self.0.shared.cached_status()
+    }
+
     /// Refresh registration and return a sanitized view; offline is an error_code.
     pub fn status(&self) -> Result<Value> {
         let shared = &self.0.shared;
@@ -203,14 +233,38 @@ impl Shared {
     fn cached_status(&self) -> Result<Value> {
         self.status
             .lock()
-            .map(|status| status.clone())
+            .map(|status| self.status_view(&status))
             .map_err(|_| err("SYNC_CONFIG"))
+    }
+
+    fn status_view(&self, status: &Status) -> Value {
+        let mut view = status.view.clone();
+        let pending = self.state.try_lock().map_or(true, |state| {
+            let updated_at = state.updated_at();
+            match &status.confirmation {
+                Some(SyncConfirmation::Version(version)) => version != updated_at,
+                Some(SyncConfirmation::LegacySuccess(sync_cutoff)) => {
+                    state::instant(updated_at).map_or(true, |time| time > *sync_cutoff)
+                }
+                None => updated_at != state::EPOCH,
+            }
+        });
+        view["pending"] = pending.into();
+        view
     }
 
     fn set_error(&self, code: &str) {
         if let Ok(mut status) = self.status.lock() {
+            let status = &mut status.view;
             status["error_code"] = Value::String(fixed_error(code));
             status["running"] = Value::Bool(false);
+            status["application_running"] = Value::Bool(false);
+            if matches!(
+                code,
+                "AGENT_UNAVAILABLE" | "AGENT_TOKEN" | "UNAUTHORIZED" | "AGENT_PROTOCOL"
+            ) {
+                status["connected"] = Value::Bool(false);
+            }
         }
     }
 
@@ -227,57 +281,73 @@ impl Shared {
             return Err(err("AGENT_PROTOCOL"));
         }
         let item = self.item(view);
-        // Records are newest first. An unrelated application's manual run must
-        // not replace this application's result; a manager-wide run can apply.
-        let records = view["records"].as_array();
-        let applicable = |record: &&Value| {
-            record["app_id"] == self.options.app_id
-                || (record["app_id"].is_null()
-                    && item.is_some_and(|item| {
-                        item["enabled"] == true
-                            && (record["trigger"] != "scheduled"
-                                || item["auto_sync"].as_bool().unwrap_or(true))
-                    }))
-        };
-        let latest = records.and_then(|records| records.iter().find(applicable));
-        let legacy = records.is_none();
-        let last_synced = records
-            .and_then(|records| {
-                records
-                    .iter()
-                    .filter(applicable)
-                    .find(|record| record["state"] == "success")
-            })
-            .map(|record| &record["completed_at"])
-            .or_else(|| legacy.then_some(&view["status"]["last_synced_at"]))
-            .and_then(Value::as_str)
-            .filter(|value| state::valid_time(value));
-        let deferred = view["deferred"].as_array().and_then(|deferred| {
-            let id = item?.get("id")?;
-            deferred.iter().find(|entry| entry.get("id") == Some(id))
-        });
-        let code = deferred
-            .and_then(|entry| entry["reason"].as_str())
-            .map(fixed_error)
-            .or_else(|| {
-                latest
-                    .filter(|record| record["state"] == "error")
-                    .map(|record| {
-                        fixed_error(record["error_code"].as_str().unwrap_or("SYNC_FAILED"))
+        let id = item.and_then(|item| item["id"].as_str());
+        let (last_synced, code, confirmation) =
+            if let Some(results) = view["application_results"].as_object() {
+                let result = id.and_then(|id| results.get(id)).unwrap_or(&Value::Null);
+                let version = result["updated_at"]
+                    .as_str()
+                    .filter(|version| state::valid_time(version))
+                    .map(|version| SyncConfirmation::Version(version.into()));
+                (
+                    result["last_synced_at"].as_str(),
+                    result["error_code"].as_str(),
+                    version,
+                )
+            } else {
+                // Older managers record a scope only for application-initiated runs.
+                // A manager-wide record cannot prove that this item participated.
+                let mut records = view["records"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|record| item.is_some() && record["app_id"] == self.options.app_id);
+                let latest = records.next();
+                let success = latest
+                    .into_iter()
+                    .chain(records)
+                    .find(|record| record["state"] == "success");
+                let last_synced = success.and_then(|record| record["completed_at"].as_str());
+                let code = view["deferred"]
+                    .as_array()
+                    .and_then(|deferred| {
+                        deferred
+                            .iter()
+                            .find(|entry| entry["id"].as_str() == id && id.is_some())
                     })
-            })
-            .or_else(|| (legacy && view["status"]["state"] == "error").then(|| err("SYNC_FAILED")));
-        let status = json!({
+                    .and_then(|entry| entry["reason"].as_str())
+                    .or_else(|| {
+                        latest
+                            .filter(|record| record["state"] == "error")
+                            .map(|record| record["error_code"].as_str().unwrap_or("SYNC_FAILED"))
+                    });
+                // The run's start keeps edits made during it pending where the record has both times.
+                let confirmation = success
+                    .and_then(|record| record["started_at"].as_str())
+                    .or(last_synced)
+                    .and_then(|time| state::instant(time).ok())
+                    .map(SyncConfirmation::LegacySuccess);
+                (last_synced, code, confirmation)
+            };
+        let running = view["running"].as_bool().unwrap_or(false);
+        let application_running = running
+            && view["active_application_ids"].as_array().is_none_or(|ids| {
+                id.is_some_and(|id| ids.iter().any(|entry| entry.as_str() == Some(id)))
+            });
+        let view = json!({
+            "connected": true,
             "registered": item.is_some(),
             "enabled": item.and_then(|item| item["enabled"].as_bool()).unwrap_or(false),
             "auto_sync": item.map(|item| item["auto_sync"].as_bool().unwrap_or(true)).unwrap_or(false),
             "manager_auto_sync": view["policy"]["auto_sync_enabled"].as_bool().unwrap_or(false),
-            "last_synced_at": last_synced,
-            "error_code": code,
-            "running": view["running"].as_bool().unwrap_or(false),
+            "last_synced_at": last_synced.filter(|value| state::valid_time(value)),
+            "error_code": code.map(fixed_error),
+            "running": running,
+            "application_running": application_running,
         });
-        *self.status.lock().map_err(|_| err("SYNC_CONFIG"))? = status.clone();
-        Ok(status)
+        let mut status = self.status.lock().map_err(|_| err("SYNC_CONFIG"))?;
+        *status = Status { view, confirmation };
+        Ok(self.status_view(&status))
     }
 
     fn request(&self, op: Value) -> Result<Sensitive> {
@@ -291,7 +361,11 @@ impl Shared {
     }
 
     fn register(&self) -> Result<()> {
-        let _guard = self.registration.lock().map_err(|_| err("SYNC_CONFIG"))?;
+        let _guard = match self.registration.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Poisoned(_)) => return Err(err("SYNC_CONFIG")),
+        };
         let result = self.register_locked();
         if let Err(code) = &result {
             self.set_error(code);
@@ -301,7 +375,9 @@ impl Shared {
 
     fn register_locked(&self) -> Result<()> {
         let view = self.request(json!({"op": "sync_read"}))?;
-        self.accept_view(&view.0)?;
+        if !view.0["items"].is_array() || !view.0["policy"].is_object() {
+            return Err(err("AGENT_PROTOCOL"));
+        }
         let existing = self.item(&view.0);
         let interface = json!({"socket_path": self.socket, "path": "/config"});
         let matches = existing.is_some_and(|item| {
@@ -309,8 +385,12 @@ impl Shared {
                 && item["application"]["app_name"] == self.options.app_name
                 && item["application"]["sync_interface"] == interface
         });
-        if !matches {
-            let view = self.request(json!({
+        let view = if matches {
+            view
+        } else {
+            // auto_sync is manager-owned and retained by registration; omitting
+            // it also preserves the original ApplicationRegistration wire API.
+            self.request(json!({
                 "op": "sync_register_application",
                 "request": {
                     "app_id": self.options.app_id, "app_name": self.options.app_name,
@@ -318,17 +398,22 @@ impl Shared {
                     "sync_interface": interface,
                     "enabled": existing.and_then(|item| item["enabled"].as_bool()).unwrap_or(true),
                 },
-            }))?;
-            // auto_sync is manager-owned and retained by registration; omitting
-            // it also preserves the original ApplicationRegistration wire API.
-            self.accept_view(&view.0)?;
-        }
+            }))?
+        };
+        self.accept_view(&view.0)?;
         Ok(())
     }
 
     fn operation(&self, op: Value) -> Result<Value> {
+        let _guard = self.registration.lock().map_err(|_| err("SYNC_CONFIG"))?;
         let result = (|| {
-            self.register()?;
+            self.register_locked()?;
+            if op["op"] == "sync_run_application" {
+                let mut status = self.status.lock().map_err(|_| err("SYNC_CONFIG"))?;
+                status.view["running"] = true.into();
+                status.view["application_running"] = true.into();
+                status.view["error_code"] = Value::Null;
+            }
             let view = self.request(op)?;
             self.accept_view(&view.0)
         })();

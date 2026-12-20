@@ -97,7 +97,7 @@ pub(super) fn write_atomic(p: &Path, data: &[u8]) -> Result<()> {
 /// Windows reports lock contention as `ERROR_LOCK_VIOLATION` (33) rather than
 /// `ErrorKind::WouldBlock`, so testing only the `io::ErrorKind` silently turned a
 /// busy lock into an immediate `IO` failure and skipped the bounded retry window.
-fn lock_is_contended(e: &std::io::Error) -> bool {
+pub(super) fn lock_is_contended(e: &std::io::Error) -> bool {
     if e.kind() == std::io::ErrorKind::WouldBlock {
         return true;
     }
