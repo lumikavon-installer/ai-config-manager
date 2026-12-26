@@ -113,6 +113,16 @@ beforeEach(() => {
       sync = { ...sync, repo: args?.repo as string, provider: args?.provider as SyncProvider, git_branch: args?.gitBranch as string };
       return sync;
     }
+    if (command === "sync_save_backup_targets") {
+      const targets = args?.targets as Pick<NonNullable<SyncView["backup_targets"]>[number], "kind" | "location">[];
+      sync = {
+        ...sync,
+        backup_targets: targets.map((target) => ({ ...target, last_synced_at: null, error_code: null })),
+        encryption_secret_present: sync.encryption_secret_present || !!args?.encryptionSecret,
+        status: sync.repo || targets.length ? sync.status : syncView().status,
+      };
+      return sync;
+    }
     if (command === "sync_create_repository") {
       const request = args?.request as { repo: string };
       const repo = request.repo.includes("/") ? request.repo : `alice/${request.repo}`;
@@ -128,15 +138,17 @@ beforeEach(() => {
       return sync;
     }
     if (command === "sync_run" || command === "sync_run_application") {
+      const timestamp = "2026-11-04T00:00:00Z";
       sync = {
         ...sync,
+        backup_targets: sync.backup_targets?.map((target) => ({ ...target, last_synced_at: timestamp, error_code: null })),
         status: {
           ...sync.status,
           state: "success",
-          message: "Synced 2 item(s) to GitHub.",
-          item_count: 2,
-          last_synced_at: "2026-11-04T00:00:00Z",
-          remote_url: `https://github.com/${sync.repo}/blob/main/.ai-config-manager/sync.enc`,
+          message: "Sync succeeded.",
+          item_count: sync.repo ? 2 : 1,
+          last_synced_at: timestamp,
+          remote_url: sync.repo ? `https://github.com/${sync.repo}/blob/main/.ai-config-manager/sync.enc` : null,
         },
       };
       return sync;
@@ -171,7 +183,7 @@ async function openTarget() {
 }
 
 describe("configuration sync card", () => {
-  it("exports and imports encrypted ZIP packages without exposing the password", async () => {
+  it("exports encrypted ZIP packages and offers ZIP or JSON import without exposing the password", async () => {
     await openSync();
     await tab("同步列表");
     const password = screen.getByLabelText("配置包密码");
@@ -184,13 +196,41 @@ describe("configuration sync card", () => {
     expect(password).toHaveValue("");
 
     await userEvent.type(password, "synthetic-archive-password");
-    await userEvent.click(screen.getByRole("button", { name: "导入配置 ZIP" }));
+    expect(screen.getByText(/将本机已启用的配置（含 AI 配置）加密导出为 ZIP。可导入含同步快照的 ZIP，或选择本地保存或从 SSH 备份目录下载的独立加密 JSON 文件。JSON 文件可包含 AI 配置、已登记文件或应用配置。/)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "导入 ZIP 或加密 JSON" }));
     await userEvent.click(screen.getByRole("button", { name: "继续" }));
     await waitFor(() => expect(ipc.invoke).toHaveBeenCalledWith("sync_import_archive", {
       password: "synthetic-archive-password",
     }));
     expect(await screen.findByText(/已导入 1 项/)).toBeInTheDocument();
     expect(password).toHaveValue("");
+  });
+
+  it("refreshes the selected endpoint after importing AI configuration", async () => {
+    const embedding = { ...config, configured: true, endpoint: "embedding", base_url: "https://embedding.example/v1" };
+    const restored = { ...embedding, base_url: "https://restored.example/v1", revision: "restored-revision" };
+    const defaultInvoke = ipc.invoke.getMockImplementation()!;
+    let endpointConfig = embedding;
+    ipc.invoke.mockImplementation(async (command, args) => {
+      if (command === "endpoint_read") return endpointConfig;
+      if (command === "sync_import_archive") {
+        endpointConfig = restored;
+        return { item_count: 1, skipped_count: 0, ai_config_updated: true, issues: [] };
+      }
+      return defaultInvoke(command, args);
+    });
+    render(<App />);
+    await screen.findByDisplayValue(config.base_url);
+    await userEvent.click(screen.getByRole("tab", { name: "向量模型" }));
+    await screen.findByDisplayValue(embedding.base_url);
+    await tab("同步列表");
+    edit("配置包密码", "synthetic-restore-key");
+    await userEvent.click(screen.getByRole("button", { name: "导入 ZIP 或加密 JSON" }));
+    await userEvent.click(screen.getByRole("button", { name: "继续" }));
+    expect(await screen.findByText(/已导入 1 项/)).toBeVisible();
+    expect(ipc.invoke).toHaveBeenLastCalledWith("endpoint_read", { kind: "embedding" });
+    await userEvent.click(screen.getByRole("button", { name: "配置" }));
+    expect(await screen.findByDisplayValue(restored.base_url)).toBeVisible();
   });
 
   it("saves the target and shows status when syncing a registered application", async () => {
@@ -239,6 +279,91 @@ describe("configuration sync card", () => {
         "https://github.com/alice/new-configs/blob/main/.ai-config-manager/sync.enc",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("saves, runs, and removes a Windows directory backup with only AI configuration", async () => {
+    sync = syncView({ repo: "", token_present: false, encryption_secret_present: false, backup_targets: [] });
+    await openSync();
+    const backupPanel = () => within(screen.getByRole("region", { name: "加密目录备份" }));
+    const save = () => backupPanel().getByRole("button", { name: "保存备份目录" });
+    await userEvent.click(backupPanel().getByRole("button", { name: "添加本地目录" }));
+    expect(backupPanel().getByLabelText("本地目录")).toHaveValue("D:\\@aiconfig");
+    edit("GitHub 仓库", "alice/draft");
+    edit("GitHub Token", "synthetic-draft-token");
+    edit("备份加密密码", "synthetic-encryption-value");
+    await userEvent.click(save());
+    expect(ipc.invoke).toHaveBeenCalledWith("sync_save_backup_targets", {
+      targets: [{ kind: "local", location: "D:\\@aiconfig" }], encryptionSecret: "synthetic-encryption-value",
+    });
+    expect(await backupPanel().findByText("备份目录已保存。")).toBeVisible();
+    expect(backupPanel().getByText("尚未备份")).toBeVisible();
+    expect(screen.getByLabelText("GitHub 仓库")).toHaveValue("alice/draft");
+    expect(screen.getByLabelText("GitHub Token")).toHaveValue("synthetic-draft-token");
+    edit("GitHub 仓库", "");
+    edit("GitHub Token", "");
+
+    await tab("同步列表");
+    const run = () => screen.getByRole("button", { name: "立即同步" });
+    expect(run()).toBeEnabled();
+    await userEvent.click(run());
+    expect(ipc.invoke).toHaveBeenCalledWith("sync_run");
+    expect(ipc.invoke.mock.calls.some(([command]) => command === "sync_run_application")).toBe(false);
+    expect(await screen.findByText("2026-11-04T00:00:00Z")).toBeVisible();
+
+    await tab("同步目标");
+    expect(backupPanel().getByText(/最近成功备份/)).toHaveTextContent("2026-11-04T00:00:00.000Z");
+    await userEvent.click(backupPanel().getByRole("button", { name: /移除目录/ }));
+    await userEvent.click(save());
+    expect(ipc.invoke).toHaveBeenCalledWith("sync_save_backup_targets", { targets: [], encryptionSecret: null });
+    expect(await backupPanel().findByText("尚未配置备份目录。")).toBeVisible();
+
+    await tab("同步列表");
+    expect(screen.getByText("尚未同步")).toBeVisible();
+    expect(run()).toBeDisabled();
+    expect(ipc.invoke.mock.calls.filter(([command]) => command === "sync_run")).toHaveLength(1);
+  });
+
+  it("reports an unconfirmed directory run and keeps its fixed error code in sync records", async () => {
+    const target = { kind: "local", location: "D:\\mock-backup", last_synced_at: null, error_code: null } as const;
+    sync = syncView({ repo: "", token_present: false, backup_targets: [target] });
+    await openSync();
+    await tab("同步列表");
+    const code = "BACKUP_COMMIT_UNCERTAIN";
+    ipc.invoke.mockImplementationOnce(async () => {
+      sync = { ...sync, status: { ...sync.status, state: "error" },
+        backup_targets: [{ ...target, error_code: code }], records: [{ ...record(0), state: "error", error_code: code }] };
+      throw { code, message: "private-backup-details" };
+    });
+    await userEvent.click(screen.getByRole("button", { name: "立即同步" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("快照可能已发布。请先检查备份目录中的现有快照。");
+    await waitFor(() => expect(screen.getAllByRole("status").some((entry) => entry.textContent?.includes("快照可能已发布"))).toBe(true));
+    expect(document.body).not.toHaveTextContent(/private-backup-details|最近同步成功|重试/);
+    await tab("同步记录");
+    expect(await screen.findByText(code)).toBeVisible();
+  });
+
+  it("protects directory and encryption drafts on departure and discards them after confirmation", async () => {
+    await openSync();
+    await userEvent.click(screen.getByRole("button", { name: "添加本地目录" }));
+    edit("本地目录", "D:\\draft-archive");
+    edit("备份加密密码", "synthetic-unsaved-encryption");
+    const unload = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(unload);
+    expect(unload.defaultPrevented).toBe(true);
+
+    await tab("同步列表");
+    const confirmation = () => within(screen.getByRole("dialog"));
+    expect(confirmation().getByText("有未保存的更改，确定放弃吗？")).toBeVisible();
+    await userEvent.click(confirmation().getByRole("button", { name: "返回" }));
+    expect(screen.getByLabelText("本地目录")).toHaveValue("D:\\draft-archive");
+    expect(screen.getByLabelText("备份加密密码")).toHaveValue("synthetic-unsaved-encryption");
+
+    await tab("同步列表");
+    await userEvent.click(confirmation().getByRole("button", { name: "继续" }));
+    await tab("同步目标");
+    expect(screen.queryByLabelText("本地目录")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("备份加密密码")).not.toBeInTheDocument();
+    expect(ipc.invoke.mock.calls.some(([command]) => command === "sync_save_backup_targets")).toBe(false);
   });
 
   it("shows deferred items with their reason and the retry time", async () => {
@@ -909,11 +1034,14 @@ describe("application registration, sync records, and automation", () => {
     expect(screen.getByLabelText("Sync interval (minutes)")).toHaveValue(10);
     expect(screen.getByLabelText("History retention (days)")).toHaveValue(30);
     expect(screen.getByText("Not scheduled")).toBeVisible();
-    for (const name of ["Sync list", "Applications", "Sync records"]) {
+    for (const name of ["Applications", "Sync records", "Sync list"]) {
       await tab(name);
       expect(screen.getByRole("button", { name })).toHaveAttribute("aria-current", "page");
       expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(name);
     }
+    expect(screen.getByRole("button", { name: "Export configuration ZIP" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Import ZIP or encrypted JSON" })).toBeVisible();
+    expect(screen.getByText(/Export enabled configurations, including AI configuration, as an encrypted ZIP\. Import a ZIP with a sync snapshot or a standalone encrypted JSON file saved locally or downloaded from an SSH backup directory\. JSON files can contain AI settings, registered files, or application configuration\./)).toBeVisible();
     await tab("Applications");
     await userEvent.click(screen.getByRole("button", { name: "Register application" }));
     expect(screen.getByRole("dialog", { name: "Register application" })).toBeVisible();

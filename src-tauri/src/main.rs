@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod agent_server;
+#[cfg(windows)]
+mod autostart;
+mod model_commands;
 use ai_config_core::rest as rest_api;
 mod settings;
 mod sync_scheduler;
@@ -20,6 +23,7 @@ use tauri::{
     tray::TrayIconBuilder,
     Emitter, Manager, State,
 };
+#[cfg(not(windows))]
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 use zeroize::Zeroizing;
@@ -277,18 +281,18 @@ async fn sync_import_archive(
         let Some(path) = app
             .dialog()
             .file()
-            .add_filter("ZIP archive", &["zip"])
+            .add_filter("Encrypted backups", &["zip", "json"])
             .blocking_pick_file()
         else {
             return Ok(None);
         };
-        let path = path.into_path().map_err(|_| {
-            error(
-                "SYNC_ARCHIVE",
-                "Could not access the selected archive path.",
-            )
-        })?;
-        let read_error = || error("IO", "Could not read the selected archive.");
+        let path = path
+            .into_path()
+            .map_err(|_| error("SYNC_ARCHIVE", "Could not access the selected backup path."))?;
+        let json_backup = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+        let read_error = || error("IO", "Could not read the selected backup.");
         if !std::fs::metadata(&path)
             .map_err(|_| read_error())?
             .is_file()
@@ -304,10 +308,14 @@ async fn sync_import_archive(
         if bytes.len() > MAX_ARCHIVE_BYTES {
             return Err(error(
                 "SYNC_FILE_TOO_LARGE",
-                "The archive exceeds the supported size.",
+                "The backup exceeds the supported size.",
             ));
         }
-        let result = sync.import_archive(&bytes, &password)?;
+        let result = if json_backup {
+            sync.import_backup(&bytes, &password)
+        } else {
+            sync.import_archive(&bytes, &password)
+        }?;
         let _ = app.emit("sync-changed", ());
         if result.item_count > 0 || !result.issues.is_empty() {
             let _ = app.emit("config-changed", ());
@@ -349,7 +357,7 @@ fn settings_view(app: &tauri::AppHandle) -> Result<SettingsView, Error> {
         .lock()
         .map_err(|_| error("SETTINGS_LOCK", "Preferences are busy"))?;
     let mut warnings = state.warnings.clone();
-    let (autostart, autostart_known) = match app.autolaunch().is_enabled() {
+    let (autostart, autostart_known) = match autostart_enabled(app) {
         Ok(value) => (value, true),
         Err(_) => {
             warnings.push("AUTOSTART_UNKNOWN: Cannot read OS login registration; displayed status is not confirmed.".into());
@@ -370,6 +378,50 @@ fn settings_view(app: &tauri::AppHandle) -> Result<SettingsView, Error> {
         sync,
     })
 }
+fn autostart_enabled(_app: &tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(windows)]
+    let result = autostart::is_enabled();
+    #[cfg(not(windows))]
+    let result = _app.autolaunch().is_enabled();
+    result.map_err(|error| error.to_string())
+}
+
+fn update_autostart(_app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    let result = autostart::set_enabled(enabled);
+    #[cfg(not(windows))]
+    let result = if enabled {
+        _app.autolaunch().enable()
+    } else {
+        _app.autolaunch().disable()
+    };
+    result.map_err(|error| error.to_string())
+}
+
+fn initialize_autostart(
+    _app: &tauri::AppHandle,
+    preferences: &mut SettingsState,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        autostart::initialize(preferences).map_err(|error| error.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        if preferences.blocked.is_some() {
+            return Ok(());
+        }
+        if !preferences.settings.autostart_default_applied || autostart_enabled(_app)? {
+            update_autostart(_app, true)?;
+            if !autostart_enabled(_app)? {
+                return Err("The OS did not enable the startup entry".into());
+            }
+            preferences.record_autostart_choice()?;
+        }
+        Ok(())
+    }
+}
+
 #[tauri::command]
 async fn settings_read(app: tauri::AppHandle) -> Result<SettingsView, Error> {
     blocking(move || settings_view(&app)).await
@@ -434,17 +486,14 @@ async fn settings_save(
 }
 #[tauri::command]
 async fn autostart_set(app: tauri::AppHandle, enabled: bool) -> Result<bool, Error> {
-    let query_app = app.clone();
-    let actual = blocking(move || {
-        let manager = query_app.autolaunch();
-        if enabled {
-            manager.enable()
-        } else {
-            manager.disable()
-        }
-        .map_err(|_| error("AUTOSTART_UPDATE", "Could not update OS login registration"))?;
-        let actual = manager
-            .is_enabled()
+    blocking(move || {
+        let state = app.state::<Preferences>();
+        let mut preferences = state
+            .lock()
+            .map_err(|_| error("SETTINGS_LOCK", "Preferences are busy"))?;
+        update_autostart(&app, enabled)
+            .map_err(|_| error("AUTOSTART_UPDATE", "Could not update OS login registration"))?;
+        let actual = autostart_enabled(&app)
             .map_err(|_| error("AUTOSTART_QUERY", "Could not verify OS login registration"))?;
         if actual != enabled {
             return Err(error(
@@ -452,22 +501,12 @@ async fn autostart_set(app: tauri::AppHandle, enabled: bool) -> Result<bool, Err
                 "OS login registration did not match the requested setting",
             ));
         }
+        if preferences.record_autostart_choice().is_err() {
+            preferences.warnings.push("AUTOSTART_DEFAULT_SAVE: The explicit launch-at-login choice is active, but the preference could not be saved.".into());
+        }
         Ok(actual)
     })
-    .await?;
-    // An explicit user choice is authoritative even if the one-time install
-    // default had not been marked yet.
-    let preferences_state = app.state::<Preferences>();
-    if let Ok(mut preferences) = preferences_state.lock() {
-        if !preferences.settings.autostart_default_applied {
-            preferences.settings.autostart_default_applied = true;
-            let chosen = preferences.settings.clone();
-            if preferences.save(chosen).is_err() {
-                preferences.warnings.push("AUTOSTART_DEFAULT_SAVE: The explicit launch-at-login choice is active, but the preference could not be saved.".into());
-            }
-        }
-    }
-    Ok(actual)
+    .await
 }
 #[tauri::command]
 fn window_hide(app: tauri::AppHandle) -> Result<(), Error> {
@@ -568,19 +607,51 @@ fn tray_host_available() -> bool {
     }
 }
 fn main() {
-    let app = tauri::Builder::default()
-        // Register first: a second launch exits and restores the existing window,
-        // including when the first instance is minimized or hidden in the tray.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    {
+        let argument = std::env::args_os().nth(1);
+        if argument.as_deref() == Some(autostart::BOOTSTRAP_ARG.as_ref()) {
+            if autostart::provision(&context.config().identifier).is_err() {
+                std::process::exit(1);
+            }
+            return;
+        }
+        if argument.as_deref() == Some(autostart::UNINSTALL_ARG.as_ref()) {
+            if autostart::uninstall().is_err() {
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, arguments, _| {
+            if !arguments
+                .iter()
+                .skip(1)
+                .any(|argument| argument == "--silent")
+            {
+                show(app);
+            }
+        }))
         // Visibility is controlled by silent-start and tray availability, not by
         // the last session's hidden/minimized state.
-        .plugin(tauri_plugin_window_state::Builder::new()
-            .with_state_flags(tauri_plugin_window_state::StateFlags::SIZE
-                | tauri_plugin_window_state::StateFlags::POSITION
-                | tauri_plugin_window_state::StateFlags::MAXIMIZED)
-            .build())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--silent"])))
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+                )
+                .build(),
+        )
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(not(windows))]
+    let builder = builder.plugin(tauri_plugin_autostart::init(
+        tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+        Some(vec!["--silent"]),
+    ));
+    let app = builder
         .setup(|app| {
             let store = Arc::new(Store::new(Store::default_path()?, Arc::new(NativeVault::new())));
             app.manage(store.clone());
@@ -591,30 +662,13 @@ fn main() {
                 Arc::new(NativeSyncSecrets::new()),
             ));
             app.manage(sync.clone());
-            app.manage(sync_scheduler::SyncScheduler::start(app.handle().clone(), sync.clone()));
+            // The agent uses the stores directly and does not need preferences or the tray.
+            let agent = agent_server::AgentServer::start(app.handle().clone(), store, sync.clone());
+            app.manage(sync_scheduler::SyncScheduler::start(app.handle().clone(), sync));
             let path = app_config.join("settings.json");
             let mut preferences = SettingsState::load(path);
-            if preferences.settings.autostart_default_applied {
-                // Refresh the registration path after an update or rename, but
-                // never override a user's later decision to disable autostart.
-                if app.autolaunch().is_enabled().unwrap_or(false) {
-                    let _ = app.autolaunch().enable();
-                }
-            } else {
-                let enabled = app
-                    .autolaunch()
-                    .enable()
-                    .and_then(|_| app.autolaunch().is_enabled());
-                match enabled {
-                    Ok(true) => {
-                        preferences.settings.autostart_default_applied = true;
-                        let chosen = preferences.settings.clone();
-                        if preferences.save(chosen).is_err() {
-                            preferences.warnings.push("AUTOSTART_DEFAULT_SAVE: Launch-at-login was enabled, but the default preference could not be saved; it will be checked again on the next launch.".into());
-                        }
-                    }
-                    _ => preferences.warnings.push("AUTOSTART_DEFAULT_FAILED: Launch-at-login could not be enabled by default. Enable it from Settings after checking system permissions.".into()),
-                }
+            if initialize_autostart(app.handle(), &mut preferences).is_err() {
+                preferences.warnings.push("AUTOSTART_DEFAULT_FAILED: Launch-at-login could not be initialized. Check the current registration in Settings.".into());
             }
             update_visible_language(app.handle(), &preferences.settings.language);
             let menu = tray_menu(app.handle(), &preferences.settings.language);
@@ -630,28 +684,26 @@ fn main() {
             });
             preferences.tray_available = tray.is_ok() && tray_host_available();
             if !preferences.tray_available { preferences.warnings.push("TRAY_UNAVAILABLE: System tray creation or host detection failed; silent start and hide-to-tray are disabled for this session.".into()); }
-            let agent = match agent_server::AgentServer::start(app.handle().clone(), store, sync) {
-                Ok(server) => Some(server),
-                Err(_) => {
-                    preferences.warnings.push("AGENT_UNAVAILABLE: The local agent socket could not be started; the CLI and Skill will use the configuration file directly.".into());
-                    None
-                }
-            };
-            let silent = std::env::args().any(|a| a == "--silent") || preferences.settings.silent_start;
-            let visible = !silent || !preferences.tray_available || !preferences.warnings.is_empty();
+            if let Ok(agent) = agent {
+                app.manage(agent);
+            } else {
+                preferences.warnings.push("AGENT_UNAVAILABLE: The local agent socket could not be started; the CLI and Skill will use the configuration file directly.".into());
+            }
+            let silent_argument = std::env::args_os().skip(1).any(|argument| argument == "--silent");
+            let visible = preferences.show_on_startup(silent_argument);
             app.manage(Arc::new(Mutex::new(preferences)));
-            if let Some(agent) = agent { app.manage(agent); }
             if visible { show(app.handle()); }
             Ok(())
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.app_handle().state::<Preferences>();
-                if let Ok(state) = state.lock() {
-                    if state.settings.close_to_tray && state.tray_available {
-                        if window.hide().is_ok() { api.prevent_close(); }
-                    }
-                };
+                let close_to_tray = state
+                    .lock()
+                    .is_ok_and(|state| state.settings.close_to_tray && state.tray_available);
+                if close_to_tray && window.hide().is_ok() {
+                    api.prevent_close();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -663,11 +715,18 @@ fn main() {
             endpoint_save,
             endpoint_check,
             endpoint_test,
+            model_commands::chat_models,
+            model_commands::chat_model_save,
+            model_commands::chat_model_remove,
+            model_commands::chat_model_set_default,
+            model_commands::model_test,
+            model_commands::model_test_all,
             history_list,
             settings_read,
             settings_save,
             sync_read,
             sync_save_settings,
+            model_commands::sync_save_backup_targets,
             sync_add_item,
             sync_remove_item,
             sync_set_item_enabled,
@@ -686,7 +745,7 @@ fn main() {
             window_hide,
             window_control
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("AI配置管理器 could not start");
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::Exit) {

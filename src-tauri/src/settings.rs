@@ -95,6 +95,21 @@ impl SettingsState {
         }
         self.save_with_sync(settings, sync_parent)
     }
+    pub fn record_autostart_choice(&mut self) -> Result<(), String> {
+        if !self.settings.autostart_default_applied {
+            let mut next = self.settings.clone();
+            next.autostart_default_applied = true;
+            self.save(next)?;
+        }
+        self.warnings
+            .retain(|warning| !warning.starts_with("AUTOSTART_"));
+        Ok(())
+    }
+    pub fn show_on_startup(&self, silent_argument: bool) -> bool {
+        !(silent_argument || self.settings.silent_start)
+            || !self.tray_available
+            || !self.warnings.is_empty()
+    }
     fn save_with_sync(
         &mut self,
         settings: Settings,
@@ -194,6 +209,33 @@ mod tests {
         };
         state.save(chosen.clone()).unwrap();
         assert_eq!(SettingsState::load(path).settings, chosen);
+    }
+    #[test]
+    fn autostart_choice_marker_only_changes_after_a_successful_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::create_dir(&path).unwrap();
+        let mut state = SettingsState::load(path.clone());
+        assert!(state.record_autostart_choice().is_err());
+        assert!(!state.settings.autostart_default_applied);
+
+        fs::remove_dir(&path).unwrap();
+        let mut state = SettingsState::load(path.clone());
+        state.record_autostart_choice().unwrap();
+        assert!(SettingsState::load(path).settings.autostart_default_applied);
+    }
+    #[test]
+    fn silent_start_requires_a_working_tray_and_no_startup_warnings() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = SettingsState::load(directory.path().join("settings.json"));
+        assert!(state.show_on_startup(true));
+        state.tray_available = true;
+        assert!(!state.show_on_startup(false));
+        state.settings.silent_start = false;
+        assert!(state.show_on_startup(false));
+        assert!(!state.show_on_startup(true));
+        state.warnings.push("Synthetic startup warning".into());
+        assert!(state.show_on_startup(true));
     }
     #[test]
     fn malformed_preserved_and_warned() {

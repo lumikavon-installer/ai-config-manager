@@ -1,7 +1,7 @@
 use super::*;
 use chrono::{DateTime, Utc};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct BundleItem {
     pub(super) id: String,
     pub(super) label: String,
@@ -34,19 +34,200 @@ pub(super) struct LocalSnapshot {
     pub(super) data: Option<BundleItem>,
     revision: String,
 }
+#[derive(Default)]
 pub(super) struct SyncResult {
     pub remote: RemoteFile,
     pub item_count: usize,
     pub uploaded_count: usize,
     pub downloaded_count: usize,
     pub conflict_count: usize,
-    pub application_versions: BTreeMap<String, String>,
+    /// Only verified local winners. Never send unrelated repository entries to backups.
+    pub copies: BTreeMap<String, BundleItem>,
     /// Items whose local side could not be read or updated. Their remote copy is
     /// kept and the next attempt retries them.
     pub deferred: Vec<DeferredItem>,
 }
 
+impl SyncResult {
+    pub(super) fn empty_error(&self) -> Option<&str> {
+        (self.item_count == 0).then(|| {
+            self.deferred
+                .first()
+                .map_or("SYNC_NOT_CONFIGURED", |issue| issue.reason.as_str())
+        })
+    }
+
+    pub(super) fn backup_groups(&self) -> Result<BTreeMap<String, Vec<BundleItem>>> {
+        let mut groups = BTreeMap::<String, Vec<BundleItem>>::new();
+        for item in self.copies.values() {
+            let name = match item.kind {
+                SyncKind::AiConfig => "ai-config.json".into(),
+                SyncKind::File => format!("file-{}.json", hash(item.id.as_bytes())),
+                SyncKind::Application => {
+                    let app_id = application_id(&item.id).ok_or_else(|| err("SYNC_APPLICATION"))?;
+                    if self
+                        .deferred
+                        .iter()
+                        .any(|issue| application_id(&issue.id) == Some(app_id))
+                    {
+                        // A partial snapshot must never replace the last complete application.
+                        continue;
+                    }
+                    format!("app-{}.json", hash(app_id.as_bytes()))
+                }
+            };
+            let mut copy = item.clone();
+            copy.path = None;
+            groups.entry(name).or_default().push(copy);
+        }
+        Ok(groups)
+    }
+}
+
+// Group names are generated ASCII without NUL. Both passes use BTreeMap order.
+fn hash_group(digest: &mut Sha256, name: &str, ciphertext: &[u8]) {
+    digest.update(name.as_bytes());
+    digest.update([0]);
+    digest.update(Sha256::digest(ciphertext));
+}
+
+pub(super) fn backup_sha256(files: &[(String, Vec<u8>)]) -> String {
+    let mut digest = Sha256::new();
+    for (name, ciphertext) in files {
+        hash_group(&mut digest, name, ciphertext);
+    }
+    format!("{:x}", digest.finalize())
+}
+
+pub(super) fn retain_changed_targets(
+    targets: &mut Vec<(usize, BackupState)>,
+    groups: &BTreeMap<String, Vec<BundleItem>>,
+    secret: &str,
+) {
+    // One batch shares ciphertext. Authenticate each distinct publication once,
+    // but always verify every destination's files against its own receipt.
+    let mut verified = std::collections::BTreeSet::new();
+    targets.retain(|(_, target)| {
+        let Some(receipt) = &target.snapshot_sha256 else {
+            return true;
+        };
+        if target.view.kind != "local"
+            || target.view.error_code.is_some()
+            || target.retry_attempts != 0
+            || target.retry_at.is_some()
+            || target.view.last_synced_at.is_none()
+        {
+            return true;
+        }
+        let authenticate = (!verified.contains(receipt)).then_some(secret);
+        let current = local_snapshot_digest(&target.view.location, groups, authenticate);
+        if current.as_ref() != Some(receipt) {
+            return true;
+        }
+        verified.insert(receipt.clone());
+        false
+    });
+}
+
+fn is_snapshot_name(name: &str) -> bool {
+    name.strip_prefix("backup-")
+        .and_then(|suffix| suffix.split_once('-'))
+        .is_some_and(|(millis, nonce)| {
+            millis.len() >= 13
+                && millis.bytes().all(|byte| byte.is_ascii_digit())
+                && nonce.len() == 32
+                && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+fn local_snapshot_digest(
+    location: &str,
+    groups: &BTreeMap<String, Vec<BundleItem>>,
+    secret: Option<&str>,
+) -> Option<String> {
+    sync_directory::validate("local", location).ok()?;
+    // The writer chooses a random suffix. The newest name is only a candidate.
+    // A lost, replaced or ambiguous publication must result in a fresh write.
+    let directory = fs::read_dir(location)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .filter(|name| name.to_str().is_some_and(is_snapshot_name))
+        .max()?;
+    let directory = Path::new(location).join(directory);
+    sync_directory::validate("local", directory.to_str()?).ok()?;
+    let mut digest = Sha256::new();
+    for (name, items) in groups {
+        let path = directory.join(name);
+        safe_file(&path).ok()?;
+        let mut ciphertext = Vec::new();
+        platform::open_read(&path)
+            .ok()?
+            .take(MAX_BUNDLE_BYTES * 2 + 1)
+            .read_to_end(&mut ciphertext)
+            .ok()?;
+        if ciphertext.len() as u64 > MAX_BUNDLE_BYTES * 2 {
+            return None;
+        }
+        hash_group(&mut digest, name, &ciphertext);
+        if let Some(secret) = secret {
+            if decode_bundle(secret, &ciphertext).ok()?.values().ne(items) {
+                return None;
+            }
+        }
+    }
+    Some(format!("{:x}", digest.finalize()))
+}
+
+fn application_id(id: &str) -> Option<&str> {
+    id.strip_prefix("app:")?.split_once(':').map(|(app, _)| app)
+}
+
 impl SyncStore {
+    pub(super) fn capture_backups(&self, items: &[SyncItem]) -> SyncResult {
+        let mut snapshot = SyncResult::default();
+        for item in items {
+            match self.capture_item(item) {
+                Ok(local) => {
+                    if let Some(copy) = local.data {
+                        snapshot.copies.insert(item.id.clone(), copy);
+                    }
+                }
+                Err(error) => snapshot.deferred.push(item_issue(item, error.code)),
+            }
+        }
+        snapshot.copies.retain(|id, _| {
+            application_id(id).is_none_or(|app| {
+                !snapshot
+                    .deferred
+                    .iter()
+                    .any(|issue| application_id(&issue.id) == Some(app))
+            })
+        });
+        snapshot.item_count = snapshot.copies.len();
+        snapshot
+    }
+
+    /// Import one encrypted v1 JSON file through the existing ZIP validation and apply path.
+    pub fn import_backup(&self, bytes: &[u8], secret: &str) -> Result<ArchiveResult> {
+        if bytes.len() as u64 > MAX_BUNDLE_BYTES * 2 {
+            return Err(err("SYNC_FILE_TOO_LARGE"));
+        }
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        archive
+            .start_file(
+                SYNC_REMOTE_PATH,
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .map_err(|_| err("SYNC_ARCHIVE"))?;
+        archive.write_all(bytes).map_err(|_| err("SYNC_ARCHIVE"))?;
+        let archive = archive
+            .finish()
+            .map_err(|_| err("SYNC_ARCHIVE"))?
+            .into_inner();
+        self.import_archive(&archive, secret)
+    }
+
     pub(super) fn synchronize_target(
         &self,
         provider: SyncProvider,
@@ -69,8 +250,31 @@ impl SyncStore {
         } else {
             None
         };
-        for attempt in 0..3 {
-            let (local, mut deferred) = self.capture_local(items)?;
+        let state = self.lock_state()?;
+        let mut agreed = state.agreed.clone();
+        let scoped = state
+            .active_record
+            .as_ref()
+            .is_some_and(|record| record.app_id.is_some());
+        drop(state);
+        let mut observed = BTreeMap::new();
+        let mut submitted = BTreeMap::new();
+        let mut changed = std::collections::HashSet::new();
+        let mut published = 0;
+        let mut applied = 0;
+        'attempt: for attempt in 0..3 {
+            let (local, mut deferred) = match self.capture_local(items) {
+                Err(error) if error.code == "SYNC_LOCAL_CHANGED" && attempt < 2 => continue,
+                result => result?,
+            };
+            for snapshot in &local {
+                if observed
+                    .insert(snapshot.item.id.clone(), snapshot.revision.clone())
+                    .is_some_and(|revision| revision != snapshot.revision)
+                {
+                    changed.insert(snapshot.item.id.clone());
+                }
+            }
             let (mut remote, previous) = if let Some(git) = &git {
                 match git.fetch()? {
                     Some(snapshot) => (
@@ -86,13 +290,19 @@ impl SyncStore {
                     None => (RemoteFile::default(), BTreeMap::new()),
                 }
             } else {
-                self.fetch_remote(&client, &url, repo, token, secret)?
+                match self.fetch_remote(&client, &url, repo, token, secret) {
+                    Err(error) if error.code == "GITHUB_CONFLICT" && attempt < 2 => continue,
+                    Err(error) if !changed.is_empty() && transient_failure(&error.code) => {
+                        return Err(err("SYNC_LOCAL_CHANGED"))
+                    }
+                    result => result?,
+                }
             };
             let mut merged = previous.clone();
             let mut downloads = Vec::new();
             let mut uploaded = 0;
             let mut conflicts = 0;
-            let mut application_versions = BTreeMap::new();
+            let mut copies = BTreeMap::new();
             for snapshot in &local {
                 let old = previous.get(&snapshot.item.id);
                 if old.is_some_and(|old| old.kind != snapshot.item.kind) {
@@ -107,16 +317,28 @@ impl SyncStore {
                         }
                         let local_time = timestamp(&new.updated_at)?;
                         let remote_time = timestamp(&old.updated_at)?;
-                        let local_wins = if application
-                            && local_time == remote_time
-                            && (!differs || local_time == DateTime::<Utc>::UNIX_EPOCH)
+                        let local_wins = if local_time != remote_time {
+                            local_time > remote_time
+                        } else if !differs
+                            || (application && local_time == DateTime::<Utc>::UNIX_EPOCH)
                         {
-                            // Keep the published timestamp for identical bytes and
-                            // let an existing remote copy win over unversioned defaults.
                             false
                         } else {
-                            (local_time, hash(new.content.as_bytes()))
-                                >= (remote_time, hash(old.content.as_bytes()))
+                            // On coarse clocks, prefer a single edit over the unchanged baseline.
+                            // Two edits or first contact retain the v1 deterministic ordering.
+                            let local_hash = hash(new.content.as_bytes());
+                            let remote_hash = hash(old.content.as_bytes());
+                            // A lost response can hide a successful write. Only use a
+                            // submitted version as the baseline if the refetch confirms it.
+                            match submitted
+                                .get(&new.id)
+                                .filter(|digest| **digest == remote_hash)
+                                .or_else(|| agreed.get(&new.id))
+                            {
+                                Some(last) if *last == remote_hash => true,
+                                Some(last) if *last == local_hash => false,
+                                _ => local_hash > remote_hash,
+                            }
                         };
                         if local_wins {
                             if differs {
@@ -126,6 +348,9 @@ impl SyncStore {
                             Some(new)
                         } else {
                             if differs || (application && new.updated_at != old.updated_at) {
+                                if changed.contains(&new.id) {
+                                    return Err(err("SYNC_LOCAL_CHANGED"));
+                                }
                                 downloads.push((snapshot, old));
                             }
                             Some(old)
@@ -137,13 +362,16 @@ impl SyncStore {
                         Some(new)
                     }
                     (None, Some(old)) => {
+                        if changed.contains(&snapshot.item.id) {
+                            return Err(err("SYNC_LOCAL_CHANGED"));
+                        }
                         downloads.push((snapshot, old));
                         Some(old)
                     }
                     (None, None) => None,
                 };
-                if let Some(selected) = selected.filter(|_| application) {
-                    application_versions.insert(selected.id.clone(), selected.updated_at.clone());
+                if let Some(selected) = selected {
+                    copies.insert(selected.id.clone(), selected.clone());
                 }
             }
             if merged.is_empty() {
@@ -154,15 +382,21 @@ impl SyncStore {
                 // bundle is unchanged and must not be replaced with an empty one.
                 return Ok(SyncResult {
                     remote,
-                    item_count: deferred.len(),
+                    item_count: 0,
                     uploaded_count: 0,
                     downloaded_count: 0,
                     conflict_count: conflicts,
-                    application_versions,
+                    copies,
                     deferred,
                 });
             }
-            self.record_progress(local.len(), 0, 0, conflicts, remote.sha.clone());
+            self.record_progress(
+                local.len(),
+                published,
+                applied,
+                conflicts,
+                remote.sha.clone(),
+            );
             let unchanged = merged.len() == previous.len()
                 && merged.iter().all(|(id, item)| {
                     previous.get(id).is_some_and(|old| {
@@ -171,6 +405,18 @@ impl SyncStore {
                 });
             if !unchanged || remote.sha.is_none() {
                 let encrypted = encode_bundle(secret, merged.into_values().collect())?;
+                for snapshot in local
+                    .iter()
+                    .filter(|entry| entry.item.kind != SyncKind::Application)
+                {
+                    if !self.snapshot_current(snapshot)? {
+                        changed.insert(snapshot.item.id.clone());
+                        if attempt < 2 {
+                            continue 'attempt;
+                        }
+                        return Err(err("SYNC_LOCAL_CHANGED"));
+                    }
+                }
                 let pushed = if let Some(git) = &git {
                     git.push(&encrypted, remote.sha.as_deref())
                         .map(|sha| RemoteFile {
@@ -180,57 +426,110 @@ impl SyncStore {
                 } else {
                     push_remote(&client, &url, token, &encrypted, remote.sha.as_deref())
                 };
+                // Only uploads can be confirmed by a push. Remote winners must
+                // first pass the local revision check below.
+                submitted = copies
+                    .iter()
+                    .filter(|(id, copy)| {
+                        previous
+                            .get(*id)
+                            .is_none_or(|old| old.content != copy.content)
+                    })
+                    .map(|(id, copy)| (id.clone(), hash(copy.content.as_bytes())))
+                    .collect();
                 match pushed {
-                    Ok(updated) => remote = updated,
+                    Ok(updated) => {
+                        remote = updated;
+                        published += uploaded;
+                        agreed.append(&mut submitted);
+                    }
                     Err(error)
                         if matches!(
                             error.code.as_str(),
-                            "GITHUB_CONFLICT" | "GITHUB_REJECTED" | "GIT_CONFLICT"
+                            "GITHUB_CONFLICT"
+                                | "GITHUB_REJECTED"
+                                | "GIT_CONFLICT"
+                                | "GITHUB_NETWORK"
+                                | "GITHUB_SERVER"
+                                | "GITHUB_TIMEOUT"
+                                | "GIT_READ"
+                                | "GIT_TIMEOUT"
                         ) && attempt < 2 =>
                     {
-                        continue
+                        continue;
                     }
                     Err(error) => return Err(error),
                 }
             }
-            self.record_progress(local.len(), uploaded, 0, conflicts, remote.sha.clone());
-            let mut applied = 0;
+            self.record_progress(
+                local.len(),
+                published,
+                applied,
+                conflicts,
+                remote.sha.clone(),
+            );
+            for snapshot in &local {
+                // The application checks the previous digest on PUT. For upload-only
+                // items re-read after publication to catch edits even on coarse clocks.
+                if snapshot.item.kind == SyncKind::Application
+                    && downloads
+                        .iter()
+                        .any(|(entry, _)| entry.item.id == snapshot.item.id)
+                {
+                    continue;
+                }
+                match self.snapshot_current(snapshot) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        changed.insert(snapshot.item.id.clone());
+                        if attempt < 2 {
+                            continue 'attempt;
+                        }
+                        return Err(err("SYNC_LOCAL_CHANGED"));
+                    }
+                    Err(error) if snapshot.item.kind == SyncKind::Application => {
+                        copies.remove(&snapshot.item.id);
+                        deferred.push(item_issue(&snapshot.item, error.code));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             for (snapshot, selected) in &downloads {
                 match self.apply_remote(snapshot, selected) {
                     Ok(()) => {
+                        observed.remove(&snapshot.item.id);
+                        agreed.insert(selected.id.clone(), hash(selected.content.as_bytes()));
                         applied += 1;
                         self.record_progress(
                             local.len(),
-                            uploaded,
+                            published,
                             applied,
                             conflicts,
                             remote.sha.clone(),
                         );
                     }
+                    Err(error)
+                        if error.code == "SYNC_LOCAL_CHANGED"
+                            && attempt < 2
+                            && (snapshot.item.kind != SyncKind::Application || !scoped) =>
+                    {
+                        changed.insert(snapshot.item.id.clone());
+                        continue 'attempt;
+                    }
                     Err(error) if snapshot.item.kind == SyncKind::Application => {
-                        application_versions.remove(&snapshot.item.id);
-                        deferred.push(DeferredItem {
-                            id: snapshot.item.id.clone(),
-                            label: snapshot.item.label.clone(),
-                            kind: snapshot.item.kind.clone(),
-                            reason: error.code,
-                        });
+                        copies.remove(&snapshot.item.id);
+                        deferred.push(item_issue(&snapshot.item, error.code));
                     }
                     Err(error) => return Err(error),
                 }
             }
             return Ok(SyncResult {
                 remote,
-                item_count: local
-                    .iter()
-                    .filter(|snapshot| {
-                        snapshot.data.is_some() || previous.contains_key(&snapshot.item.id)
-                    })
-                    .count(),
-                uploaded_count: uploaded,
+                item_count: copies.len(),
+                uploaded_count: published,
                 downloaded_count: applied,
                 conflict_count: conflicts,
-                application_versions,
+                copies,
                 deferred,
             });
         }
@@ -239,6 +538,27 @@ impl SyncStore {
         } else {
             "GITHUB_CONFLICT"
         }))
+    }
+
+    fn snapshot_current(&self, snapshot: &LocalSnapshot) -> Result<bool> {
+        if snapshot.item.kind == SyncKind::AiConfig {
+            // Verify the storage revision without decrypting or touching the vault again.
+            let _lock = self.store.lock()?;
+            let Some(bytes) = read_bounded(&self.store.path)?.map(Zeroizing::new) else {
+                return Ok(snapshot.data.is_none());
+            };
+            let modified = fs::metadata(&self.store.path)
+                .and_then(|file| file.modified())
+                .map_err(|_| err("IO"))?;
+            return Ok(hash(&bytes) == snapshot.revision
+                && snapshot.data.as_ref().is_some_and(|copy| {
+                    copy.updated_at == DateTime::<Utc>::from(modified).to_rfc3339()
+                }));
+        }
+        let current = self.capture_item(&snapshot.item)?;
+        Ok(current.revision == snapshot.revision
+            && current.data.as_ref().map(|item| &item.updated_at)
+                == snapshot.data.as_ref().map(|item| &item.updated_at))
     }
 
     fn record_progress(
@@ -358,14 +678,47 @@ impl SyncStore {
                 let path = validate_file_path(
                     local.item.path.as_deref().ok_or_else(|| err("SYNC_PATH"))?,
                 )?;
-                let current =
-                    Zeroizing::new(read_bounded(&path)?.ok_or_else(|| err("SYNC_LOCAL_CHANGED"))?);
-                if hash(&current) != local.revision {
-                    return Err(err("SYNC_LOCAL_CHANGED"));
-                }
-                write_atomic(&path, &content)?;
                 let modified: std::time::SystemTime = timestamp(&selected.updated_at)?.into();
-                set_modified(&path, modified)
+                // Stage both content and mtime before checking the current revision. Never
+                // reopen the published path to set the mtime of a concurrent writer's file.
+                let stage = path.with_file_name(format!(".stage-{}", random_id()));
+                let mut file = platform::open_private(&stage, true)?;
+                let commit = (|| {
+                    file.write_all(&content)
+                        .and_then(|_| file.set_modified(modified))
+                        .and_then(|_| file.sync_all())
+                        .map_err(|_| err("IO"))?;
+                    drop(file);
+                    #[cfg(windows)]
+                    let _guard = {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        use windows_sys::Win32::Storage::FileSystem::{
+                            FILE_SHARE_DELETE, FILE_SHARE_READ,
+                        };
+                        fs::OpenOptions::new()
+                            .read(true)
+                            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                            .open(&path)
+                            .map_err(|_| err("SYNC_LOCAL_CHANGED"))?
+                    };
+                    #[cfg(unix)]
+                    let _guard = {
+                        let current =
+                            platform::open_read(&path).map_err(|_| err("SYNC_LOCAL_CHANGED"))?;
+                        lock_bounded(&current)?;
+                        current
+                    };
+                    if !self.snapshot_current(local)? {
+                        return Err(err("SYNC_LOCAL_CHANGED"));
+                    }
+                    // Windows needs POSIX rename semantics to replace an open destination.
+                    fs::rename(&stage, &path).map_err(|_| err("IO"))?;
+                    sync_parent(&path)
+                })();
+                if commit.is_err() {
+                    let _ = fs::remove_file(&stage);
+                }
+                commit
             }
             SyncKind::Application => crate::sync_application::apply(
                 &local
@@ -402,7 +755,7 @@ impl SyncStore {
         let sha = metadata
             .get("sha")
             .and_then(JsonValue::as_str)
-            .filter(|sha| !sha.is_empty())
+            .filter(|sha| !sha.trim().is_empty())
             .ok_or_else(|| err("GITHUB_REJECTED"))?
             .to_string();
         let remote = RemoteFile {
@@ -525,6 +878,7 @@ fn push_remote(
             content
                 .get("sha")
                 .and_then(JsonValue::as_str)
+                .filter(|sha| !sha.trim().is_empty())
                 .ok_or_else(|| err("GITHUB_REJECTED"))?
                 .into(),
         ),
@@ -706,7 +1060,16 @@ mod tests {
 
     #[test]
     fn remote_newer_wins_locally_and_remote_paths_are_never_used() {
-        let (_dir, sync, file, id, listener) = setup();
+        let (directory, sync, file, id, listener) = setup();
+        let backups = directory.path().join("backups");
+        sync.save_backup_targets(
+            vec![BackupTarget {
+                kind: "local".into(),
+                location: backups.to_str().unwrap().into(),
+            }],
+            None,
+        )
+        .unwrap();
         let encrypted = encrypted_item(&id, "remote newer", "2026-01-02T00:00:00Z");
         let server = thread::spawn(move || {
             let (stream, request) = read_request(&listener);
@@ -727,6 +1090,19 @@ mod tests {
         assert_eq!(view.records[0].downloaded_count, 1);
         assert_eq!(view.records[0].uploaded_count, 0);
         assert_eq!(view.records[0].conflict_count, 1);
+        let snapshot = fs::read_dir(backups)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read_dir(&snapshot).unwrap().count(), 1);
+        let encrypted =
+            fs::read(snapshot.join(format!("file-{}.json", hash(id.as_bytes())))).unwrap();
+        let restored = decode_bundle("test-sync-secret", &encrypted).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert!(restored[&id].path.is_none());
+        assert_eq!(&*restored[&id].content, &STANDARD.encode("remote newer"));
     }
 
     #[test]
@@ -839,6 +1215,93 @@ mod tests {
         server.join().unwrap();
         assert_eq!(fs::read(file).unwrap(), b"local");
         assert_eq!(sync.view().records.len(), 1);
+        let state = sync.lock_state().unwrap();
+        assert_eq!(state.retry_attempts, 1);
+        assert_eq!(
+            timestamp(state.next_run().as_deref().unwrap()).unwrap(),
+            timestamp(&state.records[0].completed_at).unwrap() + chrono::Duration::minutes(1)
+        );
+    }
+
+    fn edit_with_lower_digest() -> String {
+        (0..100)
+            .map(|index| format!("edit-{index}"))
+            .find(|value| {
+                hash(STANDARD.encode(value).as_bytes()) < hash(STANDARD.encode("local").as_bytes())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn lost_push_reply_refetches_and_merges_the_edit_made_during_upload() {
+        let (_dir, sync, file, id, listener) = setup();
+        let target = file.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = read_request(&listener);
+            respond(stream, 404, "");
+            let (stream, request) = read_request(&listener);
+            let body: JsonValue =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let edit = edit_with_lower_digest();
+            fs::write(&target, &edit).unwrap();
+            set_modified(&target, timestamp("2026-01-01T00:00:00Z").unwrap().into()).unwrap();
+            drop(stream);
+            let (stream, request) = read_request(&listener);
+            assert!(request.starts_with("GET "));
+            respond(
+                stream,
+                200,
+                &json!({"sha":"first", "content":body["content"]}).to_string(),
+            );
+            let (stream, request) = read_request(&listener);
+            let body: JsonValue =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["sha"], "first");
+            let envelope = STANDARD.decode(body["content"].as_str().unwrap()).unwrap();
+            let items = decode_bundle("test-sync-secret", &envelope).unwrap();
+            assert_eq!(&*items[&id].content, &STANDARD.encode(edit));
+            respond(stream, 200, r#"{"content":{"sha":"second"}}"#);
+        });
+        let view = sync.run_sync().unwrap();
+        server.join().unwrap();
+        assert_eq!(view.status.remote_sha.as_deref(), Some("second"));
+        assert_eq!(fs::read_to_string(file).unwrap(), edit_with_lower_digest());
+    }
+
+    #[test]
+    fn same_timestamp_local_edit_beats_unchanged_remote_after_restart() {
+        let (_dir, sync, file, id, listener) = setup();
+        let time = "2026-01-01T00:00:00Z";
+        let old = encrypted_item(&id, "local", time);
+        let edited = edit_with_lower_digest();
+        let expected = edited.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, request) = read_request(&listener);
+                assert!(request.starts_with("GET "));
+                respond(
+                    stream,
+                    200,
+                    &json!({"sha":"before", "content":old}).to_string(),
+                );
+            }
+            let (stream, request) = read_request(&listener);
+            let body: JsonValue =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let bytes = STANDARD.decode(body["content"].as_str().unwrap()).unwrap();
+            let items = decode_bundle("test-sync-secret", &bytes).unwrap();
+            assert_eq!(&*items[&id].content, &STANDARD.encode(expected));
+            respond(stream, 200, r#"{"content":{"sha":"after"}}"#);
+        });
+        sync.run_sync().unwrap();
+        fs::write(&file, &edited).unwrap();
+        set_modified(&file, timestamp(time).unwrap().into()).unwrap();
+        let restarted = SyncStore::new(sync.path.clone(), sync.store.clone(), sync.secrets.clone())
+            .with_api_base(sync.api_base.clone());
+        let view = restarted.run_sync().unwrap();
+        server.join().unwrap();
+        assert_eq!(view.records[0].uploaded_count, 1);
+        assert_eq!(fs::read_to_string(file).unwrap(), edited);
     }
 
     #[test]
@@ -1090,6 +1553,45 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_remote_items_cannot_turn_an_offline_run_into_a_success() {
+        let (_dir, sync, file, file_id, listener) = setup();
+        sync.set_item_enabled(&file_id, false).unwrap();
+        sync.register_application(ApplicationRegistration {
+            app_id: "offline".into(),
+            app_name: "Offline".into(),
+            config_id: "settings".into(),
+            label: "Settings".into(),
+            enabled: true,
+            sync_interface: SyncInterface {
+                socket_path: file.with_file_name("offline.sock").to_str().unwrap().into(),
+                path: "/config".into(),
+            },
+        })
+        .unwrap();
+        let encrypted = encrypted_item(&file_id, "remote", "2026-01-02T00:00:00Z");
+        let server = thread::spawn(move || {
+            let (stream, request) = read_request(&listener);
+            assert!(request.starts_with("GET "));
+            respond(
+                stream,
+                200,
+                &json!({"sha":"other", "content":encrypted}).to_string(),
+            );
+        });
+        assert_eq!(
+            sync.run_sync().unwrap_err().code,
+            "SYNC_APPLICATION_OFFLINE"
+        );
+        server.join().unwrap();
+        let view = sync.view();
+        assert_eq!(view.records[0].state, SyncState::Error);
+        assert_eq!(view.records[0].item_count, 0);
+        assert!(view.status.last_synced_at.is_none());
+        assert_eq!(view.deferred[0].id, "app:offline:settings");
+        assert_eq!(fs::read(file).unwrap(), b"local");
+    }
+
+    #[test]
     fn offline_application_is_deferred_and_retried_without_blocking_files() {
         let (_dir, sync, file, _file_id, listener) = setup();
         let socket = file.with_file_name("offline.sock");
@@ -1142,38 +1644,40 @@ mod tests {
         // the deferred entry.
         let callback = crate::agent::bind(&socket).unwrap();
         let application = thread::spawn(move || {
-            let (mut stream, _) = callback.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
+            for _ in 0..2 {
+                let (mut stream, _) = callback.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut header = String::new();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    header.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                assert!(header.starts_with("GET /config "));
+                let reply = json!({
+                    "content": STANDARD.encode("app content"),
+                    "updated_at": "2026-01-01T00:00:00Z",
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
                 .unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let mut header = String::new();
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                header.push_str(&line);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
             }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            assert!(header.starts_with("GET /config "));
-            let reply = json!({
-                "content": STANDARD.encode("app content"),
-                "updated_at": "2026-01-01T00:00:00Z",
-            })
-            .to_string();
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
         });
         let view = sync.run_sync().unwrap();
         server.join().unwrap();

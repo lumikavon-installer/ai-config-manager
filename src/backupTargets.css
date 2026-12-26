@@ -1,0 +1,45 @@
+.backup-target-list {
+  display: grid;
+  gap: 10px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.backup-target-list li {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+
+.backup-target-list li > label {
+  margin-top: 0;
+}
+
+.backup-target-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.backup-targets .backup-target-row input {
+  flex: 1 1 14rem;
+  width: auto;
+  min-width: 0;
+}
+
+.backup-target-list small {
+  display: block;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+.backup-target-status {
+  margin-top: 8px;
+}
+
+.backup-target-error {
+  color: var(--warn-text);
+}

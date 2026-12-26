@@ -31,6 +31,11 @@ fn run_with_stdin(args: &[&str], input: &str) -> std::process::Output {
 #[test]
 fn help_and_invalid_argument_are_secret_free() {
     assert!(run(&["--help"]).status.success());
+    for command in ["test-model", "test-all"] {
+        let help = run(&[command, "--help"]);
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("--voice-consent"));
+    }
     let output = run(&["not-an-operation"]);
     assert!(!output.status.success());
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -47,9 +52,10 @@ fn sync_rejects_direct_config_and_incomplete_registration_without_touching_files
         vec!["sync-add"],
         vec!["sync-add", "--label", "Other"],
         vec!["read", "--path", path.to_str().unwrap()],
+        vec!["status", "--endpoint", "openai"],
     ] {
         let output = run(&args);
-        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(2));
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["error"]["code"], "INVALID_ARGUMENT");
     }
@@ -141,15 +147,36 @@ fn set_reads_a_new_key_only_from_stdin() {
     assert!(text.contains("stdin-model"));
 }
 
+#[cfg(unix)]
 #[test]
 fn status_is_json_and_does_not_expose_a_token() {
-    let output = run(&["status"]);
-    assert!(output.status.success());
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(value["ok"].as_bool().unwrap());
-    assert!(value["data"]["socket"].is_string());
-    assert!(value["data"]["token_present"].is_boolean());
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("token\":\""));
+    // dirs uses the known profile folder on Windows, regardless of HOME.
+    let home = TempDir::new().unwrap();
+    let profile = home.path().canonicalize().unwrap();
+    let paths = ai_config_core::agent::paths_for_home(&profile);
+    let marker = "ab".repeat(32);
+
+    for token_present in [false, true] {
+        if token_present {
+            ai_config_core::agent::write_token(&paths.token, &marker).unwrap();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_ai-config"))
+            .env("HOME", &profile)
+            .env("TMPDIR", &profile)
+            .arg("status")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["ok"], true);
+        let socket = value["data"]["socket"].as_str().unwrap();
+        assert!(std::path::Path::new(socket).starts_with(&profile));
+        assert_eq!(value["data"]["agent_error"], "AGENT_UNAVAILABLE");
+        assert_eq!(value["data"]["token_present"], token_present);
+        assert!(value["data"].get("token").is_none());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(&marker));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(&marker));
+    }
 }
 
 #[test]

@@ -482,6 +482,114 @@ fieldset > small,
   font-weight: 500;
   overflow-wrap: anywhere;
 }
+.model-controls {
+  border-block: 1px solid var(--border-subtle);
+  margin: 16px 0;
+  padding: 14px 0;
+}
+.model-controls .card-top {
+  flex-wrap: wrap;
+  border-bottom: 0;
+  margin-bottom: 8px;
+  padding-bottom: 0;
+}
+.model-warning,
+.model-empty {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.model-warning {
+  margin: 0;
+}
+.model-controls label.model-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  cursor: pointer;
+}
+.model-consent input {
+  flex: none;
+  margin: 2px 0 0;
+}
+.model-consent span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.model-consent small {
+  display: block;
+  margin-top: 3px;
+  font-weight: 400;
+}
+#chat-model-management:not([hidden]),
+.model-form {
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 16px;
+  padding-top: 16px;
+}
+.model-controls h3 {
+  margin: 0 0 12px;
+  font-size: 14px;
+}
+.model-actions,
+.model-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.model-badges {
+  gap: 6px;
+  margin-top: 6px;
+}
+.model-list,
+.model-results {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.model-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 12px 0;
+}
+.model-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.model-identity {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.model-identity > small {
+  display: block;
+  margin-top: 3px;
+}
+.model-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.model-controls .probe-result {
+  align-items: center;
+}
+.model-controls .probe-result > * {
+  min-width: 0;
+}
+.model-controls .probe-result button {
+  padding: 4px 8px;
+  font-size: inherit;
+}
 .probe-result.error {
   color: #9e3530;
   background: #fff2ef;

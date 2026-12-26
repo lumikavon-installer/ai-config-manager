@@ -7,24 +7,36 @@
 use ai_config_core::agent::{self, AgentCall, AgentOp, AgentSaveRequest};
 use ai_config_core::{ConfigView, EndpointKind, Error, NativeVault, Store};
 use serde_json::{json, Value};
-use std::{io::Read, path::PathBuf, sync::Arc};
+use std::{
+    io::{IsTerminal, Read},
+    path::PathBuf,
+    sync::Arc,
+};
 use zeroize::{Zeroize, Zeroizing};
 
-const HELP: &str =
-    "ai-config-manager-cli <read|check|history|test|status|set|sync|sync-status|sync-add|agent> [options]\n\
+#[path = "commands.rs"]
+mod commands;
+
+const HELP: &str = "ai-config-manager-cli <command> [options]\n\
 JSON output never includes an API key. Default configuration: ~/.config/ai.yml\n\
+Run <command> --help for command options.\n\
 read: redacted metadata; check: validate and decrypt locally; history: last 10 changes;\n\
 test: explicit GET {base_url}/models network check; status: local agent availability;\n\
-sync: upload registered configurations to the saved GitHub target (requires desktop);\n\
-sync-status: show sync target, registered items and last result (requires desktop);\n\
+models, model-add, model-edit, model-remove, model-default: manage chat models;\n\
+test-model, test-all: make live model requests. CosyVoice requires --voice-consent;\n\
+sync: synchronize registered configurations (requires desktop);\n\
+sync-status: show targets, registered items and recent results (requires desktop);\n\
 sync-add: register a third-party file with --path PATH [--label LABEL] (requires desktop);\n\
+sync-settings, sync-targets: configure the repository and backup destinations;\n\
+sync-app, sync-app-auto: run or configure automatic sync for one application;\n\
 agent: read one JSON AgentOp from stdin, e.g. {\"op\":\"sync_read\"} (requires desktop);\n\
        credential-bearing read_decrypted operations are prohibited. No agent arguments.\n\
        AgentOp fields and operation names follow the desktop socket protocol.\n\
 --endpoint openai|embedding|laya|cosyvoice selects an AI interface (default openai)\n\
 set: update fields. Options: --base-url URL --model MODEL --api-key-stdin\n\
      --encrypt (default) --plaintext --expected-revision REV [--config PATH]\n\
-The API key is read from stdin only when --api-key-stdin is supplied. Exit 0 success; 1 failure.";
+The API key is read from stdin only when --api-key-stdin is supplied.\n\
+Exit 0 completed, 1 operation error, 2 invalid arguments, 3 failed live model test(s).";
 
 struct Args {
     operation: String,
@@ -46,16 +58,32 @@ fn error(code: &str, message: &str) -> Error {
     }
 }
 
-fn output(value: Value, success: bool) -> ! {
+fn output(value: Value, exit_code: i32) -> ! {
     println!("{value}");
-    std::process::exit(if success { 0 } else { 1 });
+    std::process::exit(exit_code);
 }
 
-fn failure(error: &Error) -> ! {
+fn failure(error: &Error, exit_code: i32) -> ! {
     output(
         json!({"ok":false,"error":{"code":error.code,"message":error.message}}),
-        false,
+        exit_code,
     )
+}
+
+fn operation_failed(error: &Error) -> ! {
+    failure(
+        error,
+        if error.code == "INVALID_ARGUMENT" {
+            2
+        } else {
+            1
+        },
+    );
+}
+
+fn completed(mut data: Value, exit_code: i32) -> ! {
+    redact_agent_value(&mut data);
+    output(json!({"ok":exit_code == 0,"data":data}), exit_code)
 }
 
 fn value<T: serde::Serialize>(value: &T) -> Result<Value, Error> {
@@ -65,6 +93,7 @@ fn value<T: serde::Serialize>(value: &T) -> Result<Value, Error> {
 fn take_value(args: &[String], index: &mut usize, name: &str) -> Result<String, Error> {
     *index += 1;
     args.get(*index)
+        .filter(|value| !value.starts_with("--"))
         .cloned()
         .ok_or_else(|| error("INVALID_ARGUMENT", &format!("{name} requires a value.")))
 }
@@ -115,6 +144,12 @@ fn parse(args: &[String]) -> Result<Args, Error> {
             "--base-url" => parsed.base_url = Some(take_value(args, &mut index, "--base-url")?),
             "--model" => parsed.model = Some(take_value(args, &mut index, "--model")?),
             "--endpoint" => {
+                if !matches!(operation.as_str(), "read" | "check" | "test" | "set") {
+                    return Err(error(
+                        "INVALID_ARGUMENT",
+                        "--endpoint is only valid with read, check, test, or set.",
+                    ));
+                }
                 let value = take_value(args, &mut index, "--endpoint")?;
                 parsed.endpoint = EndpointKind::from_key(&value).ok_or_else(|| {
                     error(
@@ -150,10 +185,10 @@ fn parse(args: &[String]) -> Result<Args, Error> {
                 plaintext_flag = true;
                 parsed.encrypt = Some(false);
             }
-            other => {
+            _ => {
                 return Err(error(
                     "INVALID_ARGUMENT",
-                    &format!("Unknown option: {other}"),
+                    "Unknown option. Use --help for available options.",
                 ))
             }
         }
@@ -169,14 +204,6 @@ fn parse(args: &[String]) -> Result<Args, Error> {
         return Err(error(
             "INVALID_ARGUMENT",
             "Write options are only valid with set.",
-        ));
-    }
-    if parsed.endpoint != EndpointKind::Openai
-        && !matches!(operation.as_str(), "read" | "check" | "test" | "set")
-    {
-        return Err(error(
-            "INVALID_ARGUMENT",
-            "--endpoint is only valid with read, check, test, or set.",
         ));
     }
     if operation.starts_with("sync") && parsed.config.is_some() {
@@ -224,7 +251,7 @@ fn redact_agent_value(value: &mut Value) {
             for (key, value) in fields {
                 if matches!(
                     key.as_str(),
-                    "api_key" | "github_token" | "encryption_secret" | "token"
+                    "api_key" | "github_token" | "encryption_secret" | "token" | "audio_base64"
                 ) {
                     wipe_value(value);
                     *value = Value::Null;
@@ -248,15 +275,7 @@ fn wipe_value(value: &mut Value) {
 }
 
 fn run_agent() -> Result<Value, Error> {
-    const MAX_INPUT: u64 = 2 * 1024 * 1024;
-    let mut input = Zeroizing::new(String::new());
-    std::io::stdin()
-        .take(MAX_INPUT + 1)
-        .read_to_string(&mut input)
-        .map_err(|_| error("INVALID_ARGUMENT", "Cannot read agent JSON from stdin."))?;
-    if input.len() as u64 > MAX_INPUT {
-        return Err(error("TOO_LARGE", "Agent JSON exceeds the size limit."));
-    }
+    let input = read_stdin(2 * 1024 * 1024)?;
     let op: AgentOp = serde_json::from_str(&input)
         .map_err(|_| error("INVALID_ARGUMENT", "Invalid agent JSON."))?;
     if matches!(
@@ -268,18 +287,12 @@ fn run_agent() -> Result<Value, Error> {
             "Credential-bearing reads are not available in the CLI.",
         ));
     }
-    let mut data = match via_agent(op) {
-        Some(Ok(data)) => data,
-        Some(Err(error)) => return Err(error),
-        None => {
-            return Err(error(
-                "AGENT_UNAVAILABLE",
-                "Start the desktop app before using agent.",
-            ))
-        }
-    };
-    redact_agent_value(&mut data);
-    Ok(data)
+    via_agent(op).unwrap_or_else(|| {
+        Err(error(
+            "AGENT_UNAVAILABLE",
+            "Start the desktop app before using agent.",
+        ))
+    })
 }
 
 fn run(args: Args) -> Result<Value, Error> {
@@ -340,20 +353,31 @@ fn run(args: Args) -> Result<Value, Error> {
         }
         "status" => {
             let paths = agent::paths()?;
-            let running = agent::is_running();
-            let mut token = agent::read_token(&paths.token).ok();
-            let token_present = token.is_some();
-            if let Some(token) = token.as_mut() {
-                token.zeroize();
-            }
+            let token_present = agent::read_token(&paths.token).map(Zeroizing::new).is_ok();
+            let (running, agent_version, agent_error) = match via_agent(AgentOp::Ping) {
+                Some(Ok(reply)) => {
+                    let version = reply.get("version").and_then(Value::as_u64);
+                    let compatible = version == Some(u64::from(agent::AGENT_VERSION));
+                    (
+                        compatible,
+                        version,
+                        (!compatible).then(|| "AGENT_PROTOCOL".into()),
+                    )
+                }
+                Some(Err(error)) => (false, None, Some(error.code)),
+                None => (false, None, Some("AGENT_UNAVAILABLE".into())),
+            };
             let config = match &args.config {
                 Some(path) => path.clone(),
                 None => Store::default_path()?,
             };
             Ok(json!({
                 "running": running,
+                "agent_version": agent_version,
+                "agent_error": agent_error,
                 "socket": paths.socket,
                 "token_present": token_present,
+                "config_exists": config.exists(),
                 "config": config
             }))
         }
@@ -368,12 +392,16 @@ fn run(args: Args) -> Result<Value, Error> {
                     enabled: true,
                 },
             };
-            via_agent(op).unwrap_or_else(|| {
-                Err(error(
-                    "AGENT_UNAVAILABLE",
-                    "Start the desktop app before registering or syncing configurations.",
-                ))
-            })
+            if matches!(op, AgentOp::SyncRead) {
+                via_agent(op).unwrap_or_else(|| {
+                    Err(error(
+                        "AGENT_UNAVAILABLE",
+                        "Start the desktop app to read sync status.",
+                    ))
+                })
+            } else {
+                agent_write(op)
+            }
         }
         _ => unreachable!(),
     }
@@ -407,15 +435,7 @@ fn set(args: Args) -> Result<Value, Error> {
                         request,
                     }
                 };
-                if let Some(result) = via_agent(save) {
-                    return result;
-                }
-                // The app exited after the read. Do not retry blindly: the
-                // request may already have been committed with a lost reply.
-                return Err(error(
-                    "AGENT_UNAVAILABLE",
-                    "The desktop app exited before the save. Re-run set after confirming the current configuration.",
-                ));
+                return agent_write(save);
             }
             Some(Err(error)) => return Err(error),
             None => {
@@ -430,6 +450,20 @@ fn set(args: Args) -> Result<Value, Error> {
     let view = store.load_endpoint(args.endpoint)?;
     let request = build_request(&args, &view, api_key, encrypt)?;
     value(&store.save_endpoint(args.endpoint, request.into_save(), "cli")?)
+}
+
+fn agent_write(op: AgentOp) -> Result<Value, Error> {
+    match via_agent(op) {
+        Some(Err(failure)) if failure.code == "AGENT_PROTOCOL" => Err(error(
+            "AGENT_PROTOCOL",
+            "The desktop did not return a valid reply. Read the current state before retrying.",
+        )),
+        Some(result) => result,
+        None => Err(error(
+            "AGENT_UNAVAILABLE",
+            "The desktop agent is unavailable. Start it and read the current state before retrying.",
+        )),
+    }
 }
 
 fn build_request(
@@ -454,12 +488,8 @@ fn build_request(
 }
 
 fn read_secret_stdin() -> Result<String, Error> {
-    let mut input = String::new();
-    std::io::stdin()
-        .read_to_string(&mut input)
-        .map_err(|_| error("INVALID_KEY", "Could not read the API key from stdin."))?;
-    let secret = input.trim().to_string();
-    input.zeroize();
+    let input = read_stdin(64 * 1024)?;
+    let secret = input.trim();
     if secret.is_empty() {
         return Err(error("INVALID_KEY", "The API key from stdin is empty."));
     }
@@ -469,33 +499,64 @@ fn read_secret_stdin() -> Result<String, Error> {
             "The API key from stdin contains control characters.",
         ));
     }
-    Ok(secret)
+    Ok(secret.to_owned())
+}
+
+fn read_stdin(limit: u64) -> Result<Zeroizing<String>, Error> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(error(
+            "INVALID_ARGUMENT",
+            "Pipe input to this command on stdin.",
+        ));
+    }
+    let mut input = Zeroizing::new(String::new());
+    stdin
+        .take(limit + 1)
+        .read_to_string(&mut input)
+        .map_err(|_| error("INVALID_ARGUMENT", "Cannot read UTF-8 input from stdin."))?;
+    if input.len() as u64 > limit {
+        return Err(error("TOO_LARGE", "Stdin input exceeds the size limit."));
+    }
+    Ok(input)
 }
 
 pub(crate) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args == ["--help"] || args == ["help"] {
+    if args.is_empty() || args == ["--help"] || args == ["-h"] || args == ["help"] {
         println!("{HELP}");
         return;
     }
+    if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
+        if let Some(help) = commands::help(&args[0]) {
+            println!("{help}");
+            return;
+        }
+    }
     if args.first().is_some_and(|arg| arg == "agent") {
         if args.len() != 1 {
-            failure(&error(
-                "INVALID_ARGUMENT",
-                "agent accepts JSON on stdin only.",
-            ));
+            failure(
+                &error("INVALID_ARGUMENT", "agent accepts JSON on stdin only."),
+                2,
+            );
         }
         match run_agent() {
-            Ok(data) => output(json!({"ok":true,"data":data}), true),
-            Err(error) => failure(&error),
+            Ok(data) => completed(data, 0),
+            Err(error) => operation_failed(&error),
+        }
+    }
+    if let Some(result) = commands::run(&args) {
+        match result {
+            Ok((data, code)) => completed(data, code),
+            Err(error) => operation_failed(&error),
         }
     }
     let parsed = match parse(&args) {
         Ok(parsed) => parsed,
-        Err(error) => failure(&error),
+        Err(error) => failure(&error, 2),
     };
     match run(parsed) {
-        Ok(data) => output(json!({"ok":true,"data":data}), true),
-        Err(error) => failure(&error),
+        Ok(data) => completed(data, 0),
+        Err(error) => operation_failed(&error),
     }
 }

@@ -26,10 +26,17 @@ pub trait ConfigAdapter: Send + Sync + 'static {
     fn read(&self) -> Result<Value>;
     fn apply(&self, value: Value, expected_sha256: &str) -> Result<()>;
 
-    /// Supply the saved modification time of this portable export on startup.
+    /// Supply the saved modification time on startup and when this export changes.
     /// Return `None` for defaults or when no reliable edit time can be identified.
     fn initial_modified_at(&self, _value: &Value) -> Result<Option<SystemTime>> {
         Ok(None)
+    }
+
+    /// Override when the value and its modification time share a transaction.
+    fn read_versioned(&self) -> Result<(Value, Option<SystemTime>)> {
+        let mut value = Sensitive(self.read()?);
+        let modified_at = self.initial_modified_at(&value.0)?;
+        Ok((std::mem::take(&mut value.0), modified_at))
     }
 
     /// If known, return the digest that `read` will export for this exact import.
@@ -68,7 +75,8 @@ struct Shared {
     adapter: Arc<dyn ConfigAdapter>,
     state: Mutex<state::State>,
     status: Mutex<Status>,
-    registration: Mutex<()>,
+    refresh: Mutex<()>,
+    operation: Mutex<()>,
     socket: PathBuf,
     manager: Option<transport::ManagerPaths>,
     control: Arc<transport::Control>,
@@ -98,6 +106,13 @@ pub fn start(options: SyncOptions, adapter: Arc<dyn ConfigAdapter>) -> Result<Sy
     )
 }
 
+fn instance_directory(options: &SyncOptions) -> PathBuf {
+    let key = hash(format!("{}:{}", options.app_id, options.config_id).as_bytes());
+    options
+        .state_dir
+        .join(format!("ai-config-sync-{}", &key[..16]))
+}
+
 fn start_at(
     mut options: SyncOptions,
     adapter: Arc<dyn ConfigAdapter>,
@@ -124,10 +139,7 @@ fn start_at(
     }
     options.app_name = options.app_name.trim().into();
     options.label = options.label.trim().into();
-    let key = hash(format!("{}:{}", options.app_id, options.config_id).as_bytes());
-    let directory = options
-        .state_dir
-        .join(format!("ai-config-sync-{}", &key[..16]));
+    let directory = instance_directory(&options);
     platform::private_dir(&directory)?;
     let lease = platform::open_private(&directory.join("instance.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lease).map_err(|_| err("SYNC_BUSY"))?;
@@ -145,7 +157,8 @@ fn start_at(
             }),
             confirmation: None,
         }),
-        registration: Mutex::new(()),
+        refresh: Mutex::new(()),
+        operation: Mutex::new(()),
         socket: socket_guard.path.clone(),
         manager,
         control: Arc::new(transport::Control::default()),
@@ -157,7 +170,7 @@ fn start_at(
     let server = shared.clone();
     thread::Builder::new()
         .name("ai-config-callback".into())
-        .spawn(move || transport::serve(listener, socket_guard, &server))
+        .spawn(move || transport::serve(listener, socket_guard, server))
         .map_err(|_| err("SYNC_CONFIG"))?;
     thread::Builder::new()
         .name("ai-config-observer".into())
@@ -166,9 +179,9 @@ fn start_at(
                 if let Err(code) = shared.observe() {
                     shared.set_error(&code);
                 } else {
-                    let _ = shared.register();
+                    let _ = shared.register(true);
                 }
-                shared.control.wait(observe_interval);
+                shared.control.wait_for_edit(observe_interval);
             }
         })
         .map_err(|_| err("SYNC_CONFIG"))?;
@@ -184,7 +197,7 @@ impl SyncHandle {
     /// Refresh registration and return a sanitized view; offline is an error_code.
     pub fn status(&self) -> Result<Value> {
         let shared = &self.0.shared;
-        let _ = shared.register();
+        let _ = shared.register(false);
         shared.cached_status()
     }
 
@@ -213,21 +226,28 @@ impl SyncHandle {
 
     /// Call after releasing the application's ordinary settings mutation lock.
     pub fn local_changed(&self) -> Result<()> {
-        let result = self.0.shared.observe();
-        if let Err(code) = &result {
-            self.0.shared.set_error(code);
+        let shared = &self.0.shared;
+        match shared.observe() {
+            Ok(changed) => {
+                if changed {
+                    shared.control.signal_edit();
+                }
+                Ok(())
+            }
+            Err(code) => {
+                shared.set_error(&code);
+                Err(code)
+            }
         }
-        result
     }
 }
 
 impl Shared {
-    fn observe(&self) -> Result<()> {
-        self.state
-            .lock()
-            .map_err(|_| err("SYNC_CONFIG"))?
-            .snapshot(self.adapter.as_ref())?;
-        Ok(())
+    fn observe(&self) -> Result<bool> {
+        let mut state = self.state.lock().map_err(|_| err("SYNC_CONFIG"))?;
+        let previous = state.updated_at().to_owned();
+        state.snapshot(self.adapter.as_ref())?;
+        Ok(state.unreported_edit() && state.updated_at() != previous)
     }
 
     fn cached_status(&self) -> Result<Value> {
@@ -336,10 +356,18 @@ impl Shared {
             });
         let view = json!({
             "connected": true,
-            "registered": item.is_some(),
+            "registered": item.is_some_and(|item| {
+                let interface = &item["application"]["sync_interface"];
+                interface["socket_path"].as_str() == self.socket.to_str() && interface["path"] == "/config"
+            }),
             "enabled": item.and_then(|item| item["enabled"].as_bool()).unwrap_or(false),
             "auto_sync": item.map(|item| item["auto_sync"].as_bool().unwrap_or(true)).unwrap_or(false),
             "manager_auto_sync": view["policy"]["auto_sync_enabled"].as_bool().unwrap_or(false),
+            "repository_configured": if view["backup_targets"].as_array().is_some_and(|targets| !targets.is_empty()) {
+                Some(true)
+            } else {
+                view["repo"].as_str().map(|repo| !repo.is_empty())
+            },
             "last_synced_at": last_synced.filter(|value| state::valid_time(value)),
             "error_code": code.map(fixed_error),
             "running": running,
@@ -360,20 +388,52 @@ impl Shared {
         )
     }
 
-    fn register(&self) -> Result<()> {
-        let _guard = match self.registration.try_lock() {
+    fn register(&self, report_edits: bool) -> Result<()> {
+        // A foreground status read must not silently lose a refresh to the
+        // observer. Only explicit controls (including a long manual run) can
+        // return the cached view while the operation is in progress.
+        let _refresh = self.refresh.lock().map_err(|_| err("SYNC_CONFIG"))?;
+        let _guard = match self.operation.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::WouldBlock) => return Ok(()),
             Err(TryLockError::Poisoned(_)) => return Err(err("SYNC_CONFIG")),
         };
-        let result = self.register_locked();
+        let result = self.register_locked(report_edits);
         if let Err(code) = &result {
             self.set_error(code);
         }
         result
     }
 
-    fn register_locked(&self) -> Result<()> {
+    fn register_locked(&self, report_edits: bool) -> Result<()> {
+        // Other apps can hold the manager's operation lock while registering at
+        // login. A busy registration was rejected before committing anything.
+        let mut delays = [50, 150, 350].into_iter();
+        let view = loop {
+            match self.registration_view() {
+                Err(code) if code == "SYNC_BUSY" => {
+                    let Some(delay) = delays.next() else {
+                        return Err(code);
+                    };
+                    self.control.wait(Duration::from_millis(delay));
+                }
+                result => break result?,
+            }
+        };
+        let status = self.accept_view(&view.0)?;
+        if report_edits
+            && view.0["application_change_notifications"] == true
+            && status["enabled"] == true
+            && status["auto_sync"] == true
+            && status["manager_auto_sync"] == true
+            && status["repository_configured"] == true
+        {
+            self.report_edit(&view.0)?;
+        }
+        Ok(())
+    }
+
+    fn registration_view(&self) -> Result<Sensitive> {
         let view = self.request(json!({"op": "sync_read"}))?;
         if !view.0["items"].is_array() || !view.0["policy"].is_object() {
             return Err(err("AGENT_PROTOCOL"));
@@ -385,29 +445,58 @@ impl Shared {
                 && item["application"]["app_name"] == self.options.app_name
                 && item["application"]["sync_interface"] == interface
         });
-        let view = if matches {
-            view
-        } else {
-            // auto_sync is manager-owned and retained by registration; omitting
-            // it also preserves the original ApplicationRegistration wire API.
-            self.request(json!({
-                "op": "sync_register_application",
-                "request": {
-                    "app_id": self.options.app_id, "app_name": self.options.app_name,
-                    "config_id": self.options.config_id, "label": self.options.label,
-                    "sync_interface": interface,
-                    "enabled": existing.and_then(|item| item["enabled"].as_bool()).unwrap_or(true),
-                },
-            }))?
+        if matches {
+            return Ok(view);
+        }
+        // auto_sync is manager-owned and retained by registration; omitting
+        // it also preserves the original ApplicationRegistration wire API.
+        let registration = self.request(json!({
+            "op": "sync_register_application",
+            "request": {
+                "app_id": self.options.app_id, "app_name": self.options.app_name,
+                "config_id": self.options.config_id, "label": self.options.label,
+                "sync_interface": interface,
+                "enabled": existing.and_then(|item| item["enabled"].as_bool()).unwrap_or(true),
+            },
+        }));
+        if matches!(&registration, Err(code) if code == "SYNC_BUSY") {
+            // The agent is reachable but a previous process's callback is stale.
+            self.accept_view(&view.0)?;
+        }
+        registration
+    }
+
+    fn report_edit(&self, view: &Value) -> Result<()> {
+        let version = {
+            let mut state = self.state.lock().map_err(|_| err("SYNC_CONFIG"))?;
+            if !state.unreported_edit() {
+                return Ok(());
+            }
+            let id = self
+                .item(view)
+                .and_then(|item| item["id"].as_str())
+                .ok_or("AGENT_PROTOCOL")?;
+            if view["application_results"][id]["updated_at"] == state.updated_at() {
+                return state.acknowledge();
+            }
+            state.updated_at().to_owned()
         };
-        self.accept_view(&view.0)?;
+        // Leave callbacks free to read or apply while the manager acknowledges.
+        let reply = self.request(json!({
+            "op": "sync_application_changed", "app_id": self.options.app_id,
+            "config_id": self.options.config_id, "updated_at": version,
+        }))?;
+        let mut state = self.state.lock().map_err(|_| err("SYNC_CONFIG"))?;
+        if reply.0 == true && state.updated_at() == version {
+            state.acknowledge()?;
+        }
         Ok(())
     }
 
     fn operation(&self, op: Value) -> Result<Value> {
-        let _guard = self.registration.lock().map_err(|_| err("SYNC_CONFIG"))?;
+        let _guard = self.operation.lock().map_err(|_| err("SYNC_CONFIG"))?;
         let result = (|| {
-            self.register_locked()?;
+            self.register_locked(false)?;
             if op["op"] == "sync_run_application" {
                 let mut status = self.status.lock().map_err(|_| err("SYNC_CONFIG"))?;
                 status.view["running"] = true.into();

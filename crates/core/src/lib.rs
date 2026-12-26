@@ -17,15 +17,21 @@ use std::{
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub mod agent;
+mod chat_models;
 mod config;
 mod crypto;
 mod filesystem;
 mod history;
+pub mod model_test;
 mod platform;
 mod probe;
 pub mod rest;
 pub mod sync;
 mod sync_application;
+pub use chat_models::{
+    ChatModelList, ChatModelPricing, ChatModelSize, ChatModelView, SaveChatModelRequest,
+    DEFAULT_CHAT_MODEL_ID,
+};
 use config::*;
 pub use crypto::{NativeVault, Secret, SecretKey, Vault};
 use filesystem::*;
@@ -59,6 +65,8 @@ fn err(code: &str) -> Error {
                 "Use an HTTP or HTTPS base URL without credentials, query, or fragment."
             }
             "INVALID_MODEL" => "A nonempty model is required.",
+            "CHAT_MODEL_NOT_FOUND" => "The chat model is not configured.",
+            "CHAT_MODEL_DEFAULT" => "Select another default before removing this chat model.",
             "INVALID_KEY" => "A nonempty API key is required.",
             "DECRYPT_FAILED" => "The saved credential could not be decrypted.",
             "TOO_LARGE" => "Configuration exceeds the supported size limit.",
@@ -136,8 +144,8 @@ pub struct ConfigView {
     #[serde(default)]
     pub configured: bool,
 }
-/// Independent model endpoints stored under `ai.<kind>`. Only the OpenAI
-/// endpoint requires a credential; local gateways commonly accept none.
+/// Independent endpoint slots under `ai.<kind>`. The OpenAI slot serves the
+/// active chat model. The legacy chat model requires a credential.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EndpointKind {
@@ -166,6 +174,13 @@ impl EndpointKind {
 }
 fn default_true() -> bool {
     true
+}
+fn check_source(source: &str) -> Result<()> {
+    if matches!(source, "desktop" | "cli" | "skill" | "test") {
+        Ok(())
+    } else {
+        Err(err("INVALID_SOURCE"))
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -269,9 +284,13 @@ impl Store {
         lock_bounded(&f)?;
         Ok(f)
     }
-    fn document(&self) -> Result<(Value, String, bool)> {
+    fn document(&self) -> Result<(Document, String, bool)> {
         match read_bounded(&self.path)? {
-            None => Ok((Value::Mapping(Mapping::new()), "missing".into(), false)),
+            None => Ok((
+                Document(Value::Mapping(Mapping::new())),
+                "missing".into(),
+                false,
+            )),
             Some(raw) => {
                 let revision = hash(&raw);
                 let text =
@@ -280,6 +299,15 @@ impl Store {
                 Ok((value, revision, true))
             }
         }
+    }
+    /// Callers hold the store lock through the commit.
+    fn document_for_edit(&self, expected_revision: &str) -> Result<Document> {
+        self.recover()?;
+        let (doc, revision, _) = self.document()?;
+        if revision != expected_revision {
+            return Err(err("CONFLICT"));
+        }
+        Ok(doc)
     }
     /// Metadata for the OpenAI endpoint, kept as the default for old callers.
     pub fn load(&self) -> Result<ConfigView> {
@@ -290,21 +318,6 @@ impl Store {
         let (doc, revision, exists) = self.document()?;
         view(&doc, kind, revision, exists)
     }
-    /// Existing endpoints must be configured. Missing ones fail instead of
-    /// silently borrowing the OpenAI address or credential.
-    fn required_view(
-        &self,
-        doc: &Value,
-        kind: EndpointKind,
-        revision: String,
-        exists: bool,
-    ) -> Result<ConfigView> {
-        let v = view(doc, kind, revision, exists)?;
-        if endpoint(doc, kind)?.is_none() && kind != EndpointKind::Openai {
-            return Err(err("INVALID_CONFIG"));
-        }
-        Ok(v)
-    }
     pub fn with_config<T>(&self, f: impl FnOnce(&ConfigSnapshot) -> T) -> Result<T> {
         self.with_endpoint(EndpointKind::Openai, f)
     }
@@ -313,20 +326,39 @@ impl Store {
         kind: EndpointKind,
         f: impl FnOnce(&ConfigSnapshot) -> T,
     ) -> Result<T> {
-        let _lock = self.lock()?;
-        let (doc, rev, exists) = self.document()?;
-        let v = self.required_view(&doc, kind, rev, exists)?;
-        let s = self.decrypt(field_in(&doc, kind, "api_key")?)?;
-        validate(&v.base_url, &v.model, &s.0, kind.requires_key())?;
-        let snapshot = ConfigSnapshot {
-            endpoint: kind,
-            base_url: v.base_url,
-            model: v.model,
-            encrypted: v.encrypted,
-            secret: s,
-        };
-        drop(_lock);
+        let lock = self.lock()?;
+        let (doc, _, _) = self.document()?;
+        let block = endpoint(&doc, kind)?;
+        if block.is_none() && kind != EndpointKind::Openai {
+            return Err(err("INVALID_CONFIG"));
+        }
+        let snapshot = self.endpoint_snapshot(
+            block,
+            kind,
+            kind.requires_key() && chat_models::default_requires_key(&doc),
+        )?;
+        drop(doc);
+        drop(lock);
         Ok(f(&snapshot))
+    }
+    fn endpoint_snapshot(
+        &self,
+        block: Option<&Mapping>,
+        endpoint: EndpointKind,
+        requires_key: bool,
+    ) -> Result<ConfigSnapshot> {
+        let stored_key = block_field(block, "api_key");
+        let base_url = block_field(block, "base_url");
+        let model = block_field(block, "model");
+        let secret = self.decrypt(stored_key)?;
+        validate(base_url, model, &secret.0, requires_key)?;
+        Ok(ConfigSnapshot {
+            endpoint,
+            base_url: base_url.into(),
+            model: model.into(),
+            encrypted: stored_key.starts_with("ENC("),
+            secret,
+        })
     }
     pub fn with_secret<T>(&self, f: impl FnOnce(&str) -> T) -> Result<T> {
         self.with_config(|c| c.with_secret(f))
@@ -345,11 +377,10 @@ impl Store {
         if !exists {
             return Ok(None);
         }
-        let (mut plain, _) = self.plain_document(&doc)?;
+        let plain = decrypt_document(self, &doc, false)?;
         validate_document(&plain)?;
         let text =
-            Zeroizing::new(serde_yaml::to_string(&plain).map_err(|_| err("INVALID_CONFIG"))?);
-        wipe_yaml(&mut plain);
+            Zeroizing::new(serde_yaml::to_string(&*plain).map_err(|_| err("INVALID_CONFIG"))?);
         let modified: chrono::DateTime<chrono::Utc> = fs::metadata(&self.path)
             .and_then(|m| m.modified())
             .map_err(|_| err("IO"))?
@@ -362,44 +393,40 @@ impl Store {
         expected_revision: &str,
         updated_at: &str,
     ) -> Result<()> {
-        let doc = parse(std::str::from_utf8(content).map_err(|_| err("SYNC_BUNDLE"))?)?;
-        if EndpointKind::ALL
-            .iter()
-            .any(|kind| field_in(&doc, *kind, "api_key").is_ok_and(|key| key.starts_with("ENC(")))
-        {
-            return Err(err("SYNC_BUNDLE"));
-        }
+        let mut doc = parse(std::str::from_utf8(content).map_err(|_| err("SYNC_BUNDLE"))?)?;
+        validate_portable(&mut doc)?;
         validate_document(&doc)?;
-        let current = self.load()?;
-        let encrypt = !current.exists || current.encrypted;
-        let (old_doc, _, old_exists) = self.document()?;
-        let old_plain = if old_exists {
-            decrypt_document(self, &old_doc).unwrap_or(old_doc)
-        } else {
-            Value::Mapping(Mapping::new())
-        };
-        let diff = self.import_diff(&old_plain, &doc)?;
         let modified: std::time::SystemTime = chrono::DateTime::parse_from_rfc3339(updated_at)
             .map_err(|_| err("SYNC_BUNDLE"))?
             .into();
-        self.commit_document(
-            doc,
-            encrypt,
-            "skill",
-            Some(modified),
-            expected_revision,
-            EndpointKind::Openai,
-            diff,
-            None,
-        )
-        .map(|_| ())
-        .map_err(|error| {
+        let sync_conflict = |error: Error| {
             if error.code == "CONFLICT" {
                 err("SYNC_LOCAL_CHANGED")
             } else {
                 error
             }
-        })
+        };
+        let _lock = self.lock()?;
+        let old_doc = self
+            .document_for_edit(expected_revision)
+            .map_err(sync_conflict)?;
+        // Only the redacted before/after comparison may tolerate a lost old key.
+        let old_plain = decrypt_document(self, &old_doc, true)?;
+        let diff = import_diff(&old_plain, &doc)?;
+        visit_keys(&mut doc, |slot, key| {
+            let previous = match slot {
+                KeySlot::Chat(id) => chat_models::chat_block(&old_doc, id),
+                KeySlot::Endpoint(kind) => endpoint(&old_doc, kind)?,
+            };
+            let previous_key = block_field(previous, "api_key");
+            let encrypt = previous_key.is_empty() || previous_key.starts_with("ENC(");
+            let mut stored = self.store_key(Secret(std::mem::take(key)), encrypt)?;
+            std::mem::swap(key, &mut stored.0);
+            Ok(())
+        })?;
+        self.commit_document(&doc, expected_revision, "skill", diff, Some(modified))
+            .map(|_| ())
+            .map_err(sync_conflict)
     }
     pub fn prune_history_before(&self, cutoff: chrono::DateTime<chrono::Utc>) -> Result<usize> {
         let _lock = self.lock()?;
@@ -513,209 +540,70 @@ impl Store {
     pub fn save_endpoint(
         &self,
         kind: EndpointKind,
-        request: SaveRequest,
+        mut request: SaveRequest,
         source: &str,
     ) -> Result<ConfigView> {
-        if !matches!(source, "desktop" | "cli" | "skill" | "test") {
-            return Err(err("INVALID_SOURCE"));
-        }
-        // Reject an already-stale revision before validating the submitted
-        // values, matching the historical precedence of CONFLICT. The commit
-        // repeats this check atomically after the merge has been prepared.
-        {
-            let _lock = self.lock()?;
-            self.recover()?;
-            let (_, revision, _) = self.document()?;
-            if revision != request.expected_revision {
-                return Err(err("CONFLICT"));
-            }
-        }
-        // Read without locking to build the merged plaintext document. The commit
-        // below re-reads under the lock and rejects a stale revision, so a
-        // concurrent writer turns this into CONFLICT instead of a lost update.
-        let (doc, revision, exists) = self.document()?;
-        let mut plain = if exists {
-            doc.clone()
-        } else {
-            Value::Mapping(Mapping::new())
-        };
-        let old = view(&doc, kind, revision.clone(), exists)?;
-        let old_key = field_in(&doc, kind, "api_key")?;
-        let secret = match request.api_key.as_ref() {
-            Some(key) => Secret(key.clone()),
-            None if old.configured => self.decrypt(old_key)?,
-            None => Secret(String::new()),
-        };
-        let mut request = request;
+        check_source(source)?;
+        let _lock = self.lock()?;
+        let before = self.document_for_edit(&request.expected_revision)?;
+        let mut stored = before.clone();
+        let old_block = endpoint(&before, kind)?;
         let key_changed = request.api_key.is_some();
+        let secret = match request.api_key.take() {
+            Some(key) => Secret(key),
+            None => self.decrypt(block_field(old_block, "api_key"))?,
+        };
         validate(
             &request.base_url,
             &request.model,
             &secret.0,
-            kind.requires_key(),
+            kind.requires_key() && chat_models::default_requires_key(&before),
         )?;
-        set_fields(
-            &mut plain,
-            kind,
-            &request.base_url,
-            &request.model,
-            &secret.0,
-        )?;
-        if let Some(key) = request.api_key.as_mut() {
-            key.zeroize();
+        let key = self.store_key(secret, request.encrypt)?;
+        let block = block_mut(ai_mut(&mut stored)?, kind.key())?;
+        set_block_fields(block, &request.base_url, &request.model, key);
+        let mut diff = Vec::new();
+        if kind == EndpointKind::Openai && !chat_models::default_requires_key(&before) {
+            chat_block_diff(
+                &mut diff,
+                chat_models::default_id(&before),
+                old_block,
+                Some(block),
+                key_changed,
+                true,
+            );
+        } else {
+            endpoint_diff(&mut diff, kind, old_block, Some(block), key_changed, true);
         }
-        let diff = self.document_diff(
-            &doc,
-            &plain,
-            &old,
-            old_key,
-            key_changed,
-            kind,
-            request.encrypt,
-        )?;
-        let view = self.commit_document(
-            plain,
-            request.encrypt,
-            source,
-            None,
-            &request.expected_revision,
-            kind,
-            diff,
-            Some(kind),
-        )?;
+        let revision =
+            self.commit_document(&stored, &request.expected_revision, source, diff, None)?;
         // A committed save is the only trigger a scheduler needs; the flag is
         // debounced by the scheduler's next sweep rather than spawning work here.
         let _ = self.mark_dirty();
-        Ok(view)
+        view(&stored, kind, revision, true)
     }
-    /// One redacted diff for the endpoint being edited, or a full diff when
-    /// importing a portable document (`kind` is its primary endpoint).
-    #[allow(clippy::too_many_arguments)]
-    fn document_diff(
-        &self,
-        old_doc: &Value,
-        new_plain: &Value,
-        old: &ConfigView,
-        old_key: &str,
-        key_changed: bool,
-        kind: EndpointKind,
-        encrypt: bool,
-    ) -> Result<Vec<FieldDiff>> {
-        let mut diff = Vec::new();
-        for (name, before, after) in [
-            (
-                "base_url",
-                old.base_url.clone(),
-                field_in(new_plain, kind, "base_url")?.to_string(),
-            ),
-            (
-                "model",
-                old.model.clone(),
-                field_in(new_plain, kind, "model")?.to_string(),
-            ),
-        ] {
-            if before != after {
-                diff.push(FieldDiff {
-                    field: field_name(kind, name),
-                    before: truncate(before),
-                    after: truncate(after),
-                });
-            }
+    fn store_key(&self, secret: Secret, encrypt: bool) -> Result<Secret> {
+        if encrypt && !secret.0.is_empty() {
+            self.encrypt(&secret).map(Secret)
+        } else {
+            Ok(secret)
         }
-        let before_encrypted = old_key.starts_with("ENC(");
-        if old.configured && before_encrypted != encrypt {
-            diff.push(FieldDiff {
-                field: field_name(kind, "encrypted"),
-                before: before_encrypted.to_string(),
-                after: encrypt.to_string(),
-            });
-        }
-        let new_key = field_in(new_plain, kind, "api_key")?;
-        if key_changed || old.key_present == new_key.is_empty() {
-            diff.push(FieldDiff {
-                field: field_name(kind, "api_key"),
-                before: if old.key_present {
-                    "[REDACTED]"
-                } else {
-                    "[EMPTY]"
-                }
-                .into(),
-                after: if new_key.is_empty() {
-                    "[EMPTY]"
-                } else {
-                    "[REDACTED]"
-                }
-                .into(),
-            });
-        }
-        // An imported document can also change the other blocks; report their
-        // address/model changes without exposing their credentials.
-        if kind == EndpointKind::Openai {
-            for other in EndpointKind::ALL
-                .iter()
-                .copied()
-                .filter(|other| *other != kind)
-            {
-                if endpoint(old_doc, other)?.is_none() && endpoint(new_plain, other)?.is_none() {
-                    continue;
-                }
-                for name in ["base_url", "model"] {
-                    let before = field_in(old_doc, other, name)?;
-                    let after = field_in(new_plain, other, name)?;
-                    if before != after {
-                        diff.push(FieldDiff {
-                            field: field_name(other, name),
-                            before: truncate(before.into()),
-                            after: truncate(after.into()),
-                        });
-                    }
-                }
-                if endpoint(old_doc, other)?.is_some() != endpoint(new_plain, other)?.is_some() {
-                    diff.push(FieldDiff {
-                        field: field_name(other, "configured"),
-                        before: endpoint(old_doc, other)?.is_some().to_string(),
-                        after: endpoint(new_plain, other)?.is_some().to_string(),
-                    });
-                }
-                let before_key = !field_in(old_doc, other, "api_key")?.is_empty();
-                let after_key = !field_in(new_plain, other, "api_key")?.is_empty();
-                if before_key != after_key {
-                    diff.push(FieldDiff {
-                        field: field_name(other, "api_key"),
-                        before: if before_key { "[REDACTED]" } else { "[EMPTY]" }.into(),
-                        after: if after_key { "[REDACTED]" } else { "[EMPTY]" }.into(),
-                    });
-                }
-            }
-        }
-        if diff.len() > 20 {
-            return Err(err("TOO_LARGE"));
-        }
-        Ok(diff)
     }
-    #[allow(clippy::too_many_arguments)]
+    /// Caller holds the store lock and has checked the loaded revision.
     fn commit_document(
         &self,
-        mut plain: Value,
-        encrypt: bool,
+        stored: &Document,
+        revision: &str,
         source: &str,
-        modified: Option<std::time::SystemTime>,
-        expected_revision: &str,
-        kind: EndpointKind,
         diff: Vec<FieldDiff>,
-        only: Option<EndpointKind>,
-    ) -> Result<ConfigView> {
-        let _lock = self.lock()?;
-        self.recover()?;
-        let (_, revision, _) = self.document()?;
-        if revision != expected_revision {
-            return Err(err("CONFLICT"));
-        }
+        modified: Option<std::time::SystemTime>,
+    ) -> Result<String> {
+        // Moving the active block into the catalog adds one level of YAML depth.
+        check_document(stored)?;
         let (mut history, before_history_revision) = self.read_history_snapshot()?;
-        // Best effort: normalize other encrypted endpoints for a stable semantic
-        // hash. A temporarily unavailable key must not block saving this endpoint.
-        let mut canonical_source = decrypt_document(self, &plain).unwrap_or_else(|_| plain.clone());
+        // Hash the complete post-edit plaintext. An explicitly replaced key is already gone.
         let canonical = {
+            let canonical_source = decrypt_document(self, stored, false)?;
             let mut tree = canonical_json(&canonical_source)?;
             let bytes =
                 Zeroizing::new(serde_json::to_vec(&tree).map_err(|_| err("INVALID_CONFIG"))?);
@@ -723,14 +611,13 @@ impl Store {
             wipe_json(&mut tree);
             hash
         };
-        wipe_yaml(&mut canonical_source);
-        let stored = store_document(self, &plain, encrypt, only)?;
-        wipe_yaml(&mut plain);
         let mut id_bytes = [0u8; 16];
         OsRng.fill_bytes(&mut id_bytes);
         let id: String = id_bytes.iter().map(|b| format!("{b:02x}")).collect();
         let mut serialized = Zeroizing::new(format!("# ai-config-manager transaction: {id}\n"));
-        serialized.push_str(&serde_yaml::to_string(&stored).map_err(|_| err("INVALID_CONFIG"))?);
+        serialized.push_str(&Zeroizing::new(
+            serde_yaml::to_string(&**stored).map_err(|_| err("INVALID_CONFIG"))?,
+        ));
         if serialized.len() as u64 > MAX_FILE {
             return Err(err("TOO_LARGE"));
         }
@@ -748,12 +635,15 @@ impl Store {
         history.truncate(10);
         validate_history(&history)?;
         let journal = Journal {
-            before_revision: revision.clone(),
+            before_revision: revision.into(),
             after_revision: after_revision.clone(),
             before_history_revision: before_history_revision.clone(),
             history,
         };
         let journal_bytes = serde_json::to_vec_pretty(&journal).map_err(|_| err("IO"))?;
+        if journal_bytes.len() as u64 > MAX_FILE {
+            return Err(err("TOO_LARGE"));
+        }
         write_atomic(&self.side(".pending.json"), &journal_bytes)?;
         let (_, current, _) = self.document()?;
         if current != revision || self.history_revision()? != before_history_revision {
@@ -774,67 +664,7 @@ impl Store {
         if let Some(modified) = modified {
             set_modified(&self.path, modified).map_err(|_| err("COMMIT_UNCERTAIN"))?;
         }
-        view(&stored, kind, after_revision, true)
-    }
-    fn plain_document(&self, doc: &Value) -> Result<(Value, String)> {
-        let plain = decrypt_document(self, doc)?;
-        Ok((
-            plain,
-            field_in(doc, EndpointKind::Openai, "api_key")?.to_string(),
-        ))
-    }
-    /// Diff for a portable document import. Both sides are plaintext, so
-    /// credentials can be compared without writing them into history.
-    fn import_diff(&self, old: &Value, new: &Value) -> Result<Vec<FieldDiff>> {
-        let mut diff = Vec::new();
-        for kind in EndpointKind::ALL {
-            let old_present = endpoint(old, kind)?.is_some();
-            let new_present = endpoint(new, kind)?.is_some();
-            if !old_present && !new_present {
-                continue;
-            }
-            for name in ["base_url", "model"] {
-                let before = field_in(old, kind, name)?;
-                let after = field_in(new, kind, name)?;
-                if before != after {
-                    diff.push(FieldDiff {
-                        field: field_name(kind, name),
-                        before: truncate(before.into()),
-                        after: truncate(after.into()),
-                    });
-                }
-            }
-            if old_present != new_present {
-                diff.push(FieldDiff {
-                    field: field_name(kind, "configured"),
-                    before: old_present.to_string(),
-                    after: new_present.to_string(),
-                });
-            }
-            let before_key = field_in(old, kind, "api_key")?;
-            let after_key = field_in(new, kind, "api_key")?;
-            if before_key != after_key {
-                diff.push(FieldDiff {
-                    field: field_name(kind, "api_key"),
-                    before: if before_key.is_empty() {
-                        "[EMPTY]"
-                    } else {
-                        "[REDACTED]"
-                    }
-                    .into(),
-                    after: if after_key.is_empty() {
-                        "[EMPTY]"
-                    } else {
-                        "[REDACTED]"
-                    }
-                    .into(),
-                });
-            }
-        }
-        if diff.len() > 20 {
-            return Err(err("TOO_LARGE"));
-        }
-        Ok(diff)
+        Ok(after_revision)
     }
     fn mark_dirty(&self) -> Result<()> {
         write_atomic(&self.side(".dirty"), b"1")
@@ -846,21 +676,6 @@ impl Store {
     }
     pub fn clear_dirty_flag(&self) {
         let _ = fs::remove_file(self.side(".dirty"));
-    }
-}
-
-fn field_name(kind: EndpointKind, name: &str) -> String {
-    if kind == EndpointKind::Openai {
-        name.into()
-    } else {
-        format!("{}.{name}", kind.key())
-    }
-}
-fn truncate(value: String) -> String {
-    if value.len() > 8192 {
-        "[VALUE EXCEEDS LIMIT]".into()
-    } else {
-        value
     }
 }
 

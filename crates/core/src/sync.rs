@@ -3,17 +3,19 @@ pub use crate::sync_application::SyncInterface;
 use argon2::{Algorithm, Argon2, Params, Version};
 use serde_json::{json, Value as JsonValue};
 use std::collections::BTreeMap;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use std::sync::Mutex;
 use std::time::Duration;
 #[path = "sync_archive.rs"]
 mod archive;
+#[cfg(test)]
+#[path = "sync_targets_tests.rs"]
+mod backup_tests;
 #[path = "sync_bundle.rs"]
 mod bundle;
 #[path = "sync_git.rs"]
 mod git;
+#[path = "sync_directory.rs"]
+mod sync_directory;
 pub use archive::{ArchiveExport, ArchiveResult, MAX_ARCHIVE_BYTES};
 
 pub const SYNC_SCHEMA_VERSION: u32 = 1;
@@ -21,6 +23,7 @@ pub const SYNC_REMOTE_PATH: &str = ".ai-config-manager/sync.enc";
 pub const AI_CONFIG_ITEM_ID: &str = "ai-config";
 const MAX_ITEM_BYTES: u64 = 1024 * 1024;
 const MAX_BUNDLE_BYTES: u64 = 8 * 1024 * 1024;
+const BACKUP_COMMIT_UNCERTAIN: &str = "BACKUP_COMMIT_UNCERTAIN";
 const SYNC_AAD: &[u8] = b"ai-config-manager:sync:v1";
 const SECRET_SERVICE: &str = "ai-config-manager-sync";
 const GITHUB_TOKEN_ACCOUNT: &str = "github-token-v1";
@@ -37,6 +40,50 @@ pub enum SyncProvider {
     #[default]
     Github,
     Git,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackupTarget {
+    pub kind: String,
+    pub location: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupTargetView {
+    pub kind: String,
+    pub location: String,
+    #[serde(default)]
+    pub last_synced_at: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BackupState {
+    #[serde(flatten)]
+    view: BackupTargetView,
+    #[serde(default)]
+    retry_attempts: u32,
+    #[serde(default)]
+    retry_at: Option<String>,
+    /// Fingerprint of the last complete local publication, over ciphertext only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_sha256: Option<String>,
+}
+
+fn sync_error(code: &str) -> Error {
+    if code == BACKUP_COMMIT_UNCERTAIN {
+        return Error {
+            code: code.into(),
+            message: "The backup was published. Parent directory durability is unconfirmed. Check the snapshot before a manual retry.".into(),
+        };
+    }
+    err(code)
+}
+
+fn retry_due(deadline: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    deadline.is_some_and(|value| bundle::timestamp(value).is_ok_and(|deadline| deadline <= now))
 }
 
 pub fn default_git_branch() -> String {
@@ -276,6 +323,8 @@ pub struct SyncView {
     pub provider: SyncProvider,
     pub git_branch: String,
     pub repo: String,
+    #[serde(default)]
+    pub backup_targets: Vec<BackupTargetView>,
     pub token_present: bool,
     pub encryption_secret_present: bool,
     pub items: Vec<SyncItem>,
@@ -287,6 +336,8 @@ pub struct SyncView {
     pub records: Vec<SyncRecord>,
     #[serde(default)]
     pub application_results: BTreeMap<String, ApplicationSyncResult>,
+    #[serde(default)]
+    pub application_change_notifications: bool,
     #[serde(default)]
     pub active_application_ids: Vec<String>,
     /// Enabled items that could not be read or updated on this attempt. Their
@@ -304,6 +355,15 @@ struct SyncConfig {
     git_branch: String,
     #[serde(default)]
     repo: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    backup_targets: Vec<BackupState>,
+    /// Last agreed content per repository item, for equal-clock edits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    agreed: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository_retry_at: Option<String>,
     #[serde(default = "default_items")]
     items: Vec<SyncItem>,
     #[serde(default)]
@@ -323,10 +383,148 @@ struct SyncConfig {
     /// Consecutive deferred/transient attempts; drives the retry backoff.
     #[serde(default)]
     retry_attempts: u32,
-    /// Set when a local AI configuration save should be uploaded soon. It is
-    /// consumed by the next scheduled attempt, including one already running.
+    /// A local configuration changed since the last global attempt started.
     #[serde(default)]
     pending_sync: bool,
+}
+
+impl SyncConfig {
+    fn record_backups(
+        &mut self,
+        writes: &[(usize, Result<()>)],
+        skipped: Option<&Error>,
+        snapshot_sha256: Option<&str>,
+        scoped: bool,
+        completed: chrono::DateTime<chrono::Utc>,
+    ) {
+        for (index, write) in writes {
+            let target = &mut self.backup_targets[*index];
+            target.snapshot_sha256 = None;
+            // A scoped attempt has its own record and cannot resolve a global failure.
+            if scoped
+                && (target.retry_attempts > 0
+                    || target.view.error_code.as_deref() == Some(BACKUP_COMMIT_UNCERTAIN))
+            {
+                continue;
+            }
+            if let Some(error) = write.as_ref().err().or(skipped) {
+                target.view.error_code = Some(error.code.clone());
+                if error.code == BACKUP_COMMIT_UNCERTAIN {
+                    target.retry_attempts = 0;
+                    target.retry_at = None;
+                } else if !scoped {
+                    target.retry_attempts = target.retry_attempts.saturating_add(1);
+                    target.retry_at =
+                        retry_deadline(&self.policy, target.retry_attempts, completed);
+                }
+            } else {
+                if !scoped && target.view.kind == "local" {
+                    target.snapshot_sha256 = snapshot_sha256.map(str::to_owned);
+                }
+                target.view.last_synced_at = Some(completed.to_rfc3339());
+                target.view.error_code = None;
+                target.retry_attempts = 0;
+                target.retry_at = None;
+            }
+        }
+    }
+
+    fn record_repository(&mut self, result: &Result<bundle::SyncResult>) {
+        match result {
+            Ok(snapshot) => {
+                self.status.remote_sha.clone_from(&snapshot.remote.sha);
+                self.status.remote_url.clone_from(&snapshot.remote.url);
+                for (id, copy) in &snapshot.copies {
+                    self.agreed
+                        .insert(id.clone(), hash(copy.content.as_bytes()));
+                }
+                self.repository_error = snapshot.empty_error().map(str::to_owned);
+            }
+            Err(error) => self.repository_error = Some(error.code.clone()),
+        }
+    }
+
+    fn record_items(
+        &mut self,
+        items: &[SyncItem],
+        result: &Result<bundle::SyncResult>,
+        failure: Option<&Error>,
+        completed: &str,
+    ) {
+        if let Ok(snapshot) = result {
+            self.deferred
+                .retain(|entry| !items.iter().any(|item| item.id == entry.id));
+            self.deferred.extend(
+                snapshot
+                    .deferred
+                    .iter()
+                    .filter(|issue| {
+                        items
+                            .iter()
+                            .any(|item| item.id == issue.id && item.auto_sync)
+                    })
+                    .cloned(),
+            );
+        }
+        for item in items
+            .iter()
+            .filter(|item| item.kind == SyncKind::Application)
+        {
+            let status = self.application_results.entry(item.id.clone()).or_default();
+            let snapshot = result.as_ref().ok();
+            let issue = snapshot
+                .and_then(|snapshot| snapshot.deferred.iter().find(|issue| issue.id == item.id));
+            let copy = snapshot.and_then(|snapshot| snapshot.copies.get(&item.id));
+            status.error_code = issue
+                .map(|issue| issue.reason.clone())
+                .or_else(|| failure.map(|error| error.code.clone()));
+            if let Some(copy) = copy {
+                if status.error_code.is_none() {
+                    status.updated_at = Some(copy.updated_at.clone());
+                    status.last_synced_at = Some(completed.into());
+                }
+            } else if status.error_code.is_none() {
+                status.error_code = Some("BACKUP_FILES".into());
+            }
+        }
+    }
+
+    fn configured(&self) -> bool {
+        !self.repo.is_empty() || !self.backup_targets.is_empty()
+    }
+
+    fn next_run(&self) -> Option<String> {
+        if !self.policy.auto_sync_enabled {
+            return None;
+        }
+        self.next_sync_at
+            .iter()
+            .chain(&self.repository_retry_at)
+            .chain(
+                self.backup_targets
+                    .iter()
+                    .filter_map(|target| target.retry_at.as_ref()),
+            )
+            .min_by_key(|value| bundle::timestamp(value).ok())
+            .cloned()
+    }
+
+    fn automatic_applications(&self) -> bool {
+        self.policy.auto_sync_enabled
+            && self
+                .items
+                .iter()
+                .any(|item| item.kind == SyncKind::Application && item.enabled && item.auto_sync)
+    }
+
+    fn schedule_soon(&mut self) {
+        let desired = chrono::Utc::now() + chrono::Duration::seconds(2);
+        if self.next_sync_at.as_deref().is_none_or(|value| {
+            bundle::timestamp(value).map_or(true, |deadline| deadline > desired)
+        }) {
+            self.next_sync_at = Some(desired.to_rfc3339());
+        }
+    }
 }
 
 fn default_items() -> Vec<SyncItem> {
@@ -349,7 +547,6 @@ pub struct SyncStore {
     store: Arc<Store>,
     secrets: Arc<dyn SyncSecrets>,
     state: Mutex<SyncConfig>,
-    running: AtomicBool,
     operation: Mutex<()>,
     warnings: Mutex<Vec<String>>,
     blocked: Mutex<Option<String>>,
@@ -365,9 +562,20 @@ impl SyncStore {
     pub fn new(path: PathBuf, store: Arc<Store>, secrets: Arc<dyn SyncSecrets>) -> Self {
         let (mut config, warnings, blocked) = load_config(&path);
         let original_records = config.records.clone();
-        let interrupted = config.active_record.is_some();
+        let interrupted =
+            config.active_record.is_some() || config.status.state == SyncState::Running;
+        for target in &mut config.backup_targets {
+            if interrupted {
+                target.snapshot_sha256 = None;
+            }
+            // Older versions queued a replay even after the final rename succeeded.
+            if target.view.error_code.as_deref() == Some(BACKUP_COMMIT_UNCERTAIN) {
+                target.retry_attempts = 0;
+                target.retry_at = None;
+            }
+        }
         ensure_ai_item(&mut config);
-        if config.status.state == SyncState::Running {
+        if interrupted {
             config.status.state = SyncState::Error;
             config.status.message = "The previous sync was interrupted.".into();
             if let Some(mut record) = config.active_record.take() {
@@ -378,9 +586,20 @@ impl SyncStore {
             }
         }
         let now = chrono::Utc::now();
-        if interrupted {
+        if config.pending_sync && config.policy.auto_sync_enabled && config.configured() {
+            // Acknowledged edits survive a restart, including a crash during upload.
+            config.schedule_soon();
+        } else if interrupted {
             // Retry an interrupted attempt soon instead of waiting a full interval.
             config.next_sync_at = retry_deadline(&config.policy, config.retry_attempts, now);
+        } else if config.configured()
+            && config.automatic_applications()
+            && config.retry_attempts == 0
+            && config.status.state == SyncState::Success
+        {
+            // An application can outlive the manager. Its registered socket and
+            // local version still match even when another device edited the remote.
+            config.schedule_soon();
         }
         prune_records(&mut config, now);
         let persist_cleanup =
@@ -390,7 +609,6 @@ impl SyncStore {
             store,
             secrets,
             state: Mutex::new(config),
-            running: AtomicBool::new(false),
             operation: Mutex::new(()),
             warnings: Mutex::new(warnings),
             blocked: Mutex::new(blocked),
@@ -415,6 +633,10 @@ impl SyncStore {
                 provider: SyncProvider::default(),
                 git_branch: default_git_branch(),
                 repo: String::new(),
+                backup_targets: Vec::new(),
+                agreed: BTreeMap::new(),
+                repository_error: None,
+                repository_retry_at: None,
                 items: default_items(),
                 status: SyncStatus::default(),
                 policy: SyncPolicy::default(),
@@ -426,29 +648,33 @@ impl SyncStore {
                 retry_attempts: 0,
                 pending_sync: false,
             });
+        self.config_view(config)
+    }
+    fn config_view(&self, config: SyncConfig) -> SyncView {
         let mut warnings = self
             .warnings
             .lock()
             .map(|warnings| warnings.clone())
             .unwrap_or_default();
-        let (token_present, encryption_secret_present) = if config.repo.is_empty() {
+        let (token_present, encryption_secret_present) = if !config.configured() {
             (false, false)
         } else {
-            let token_present = match if config.provider == SyncProvider::Github {
-                self.secrets.get(GITHUB_TOKEN_ACCOUNT)
-            } else {
-                Ok(None)
-            } {
-                Ok(Some(mut value)) => {
-                    value.zeroize();
-                    true
-                }
-                Ok(None) => false,
-                Err(error) => {
-                    push_unique(&mut warnings, &format!("{}: {}", error.code, error.message));
-                    false
-                }
-            };
+            let token_present =
+                match if !config.repo.is_empty() && config.provider == SyncProvider::Github {
+                    self.secrets.get(GITHUB_TOKEN_ACCOUNT)
+                } else {
+                    Ok(None)
+                } {
+                    Ok(Some(mut value)) => {
+                        value.zeroize();
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
+                        push_unique(&mut warnings, &format!("{}: {}", error.code, error.message));
+                        false
+                    }
+                };
             let encryption_secret_present = match self.secrets.get(SYNC_PASSWORD_ACCOUNT) {
                 Ok(Some(mut value)) => {
                     value.zeroize();
@@ -480,6 +706,12 @@ impl SyncStore {
             .map(|item| item.id.clone())
             .collect();
         SyncView {
+            next_sync_at: config.next_run(),
+            backup_targets: config
+                .backup_targets
+                .into_iter()
+                .map(|target| target.view)
+                .collect(),
             provider: config.provider,
             git_branch: config.git_branch,
             repo: config.repo,
@@ -487,12 +719,12 @@ impl SyncStore {
             encryption_secret_present,
             items: config.items,
             status: config.status,
-            running: self.running.load(Ordering::SeqCst),
+            running: config.active_record.is_some(),
             warnings,
             policy: config.policy,
-            next_sync_at: config.next_sync_at,
             records: config.records,
             application_results: config.application_results,
+            application_change_notifications: true,
             active_application_ids,
             deferred: config.deferred,
         }
@@ -523,7 +755,16 @@ impl SyncStore {
         let password = encryption_password.map(Zeroizing::new);
         let _operation = self.lock_operation()?;
         self.check_blocked()?;
-        let repo = normalize_target(provider, repo)?;
+        // Clearing an existing primary leaves directory targets and their secret intact.
+        let repo = if repo.is_empty()
+            && token.is_none()
+            && password.is_none()
+            && !self.lock_state()?.backup_targets.is_empty()
+        {
+            String::new()
+        } else {
+            normalize_target(provider, repo)?
+        };
         let git_branch = git::validate_branch(git_branch)?;
         if provider == SyncProvider::Git && token.is_some() {
             return Err(err("SYNC_TOKEN"));
@@ -551,12 +792,106 @@ impl SyncStore {
             next.status = SyncStatus::default();
             next.deferred.clear();
             next.application_results.clear();
+            next.agreed.clear();
+            next.repository_error = None;
+            next.repository_retry_at = None;
             next.retry_attempts = 0;
-            next.next_sync_at = next_deadline(&next.policy, chrono::Utc::now());
+            if !repo.is_empty() {
+                next.next_sync_at = next_deadline(&next.policy, chrono::Utc::now());
+            }
+            // An application can register before the first repository is saved.
+            if (next.pending_sync && next.policy.auto_sync_enabled)
+                || (next.repo.is_empty() && next.automatic_applications())
+            {
+                next.schedule_soon();
+            }
         }
         next.provider = provider;
         next.git_branch = git_branch;
         next.repo = repo;
+        self.save_locked(&next)?;
+        *state = next;
+        drop(state);
+        Ok(self.view())
+    }
+    pub fn save_backup_targets(
+        &self,
+        targets: Vec<BackupTarget>,
+        encryption_secret: Option<String>,
+    ) -> Result<SyncView> {
+        let secret = encryption_secret.map(Zeroizing::new);
+        let _operation = self.lock_operation()?;
+        self.check_blocked()?;
+        let mut validated = Vec::with_capacity(targets.len());
+        for target in targets {
+            #[cfg(windows)]
+            let target = if target.kind == "local" && target.location.trim().is_empty() {
+                BackupTarget {
+                    location: r"D:\@aiconfig".into(),
+                    ..target
+                }
+            } else {
+                target
+            };
+            sync_directory::validate(&target.kind, &target.location).map_err(err)?;
+            if validated.contains(&target) {
+                return Err(err("SYNC_DUPLICATE"));
+            }
+            validated.push(target);
+        }
+        if let Some(secret) = secret.as_ref() {
+            if secret.chars().count() < 8 || secret.len() > 1024 {
+                return Err(err("SYNC_PASSWORD"));
+            }
+            self.secrets.set(SYNC_PASSWORD_ACCOUNT, secret)?;
+        } else if !validated.is_empty()
+            && self
+                .secrets
+                .get(SYNC_PASSWORD_ACCOUNT)?
+                .map(Zeroizing::new)
+                .is_none()
+        {
+            return Err(err("SYNC_PASSWORD"));
+        }
+        let mut state = self.lock_state()?;
+        let mut next = state.clone();
+        let mut added = false;
+        next.backup_targets = validated
+            .into_iter()
+            .map(|target| {
+                state
+                    .backup_targets
+                    .iter()
+                    .find(|old| {
+                        old.view.kind == target.kind && old.view.location == target.location
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        added = true;
+                        BackupState {
+                            view: BackupTargetView {
+                                kind: target.kind,
+                                location: target.location,
+                                last_synced_at: None,
+                                error_code: None,
+                            },
+                            retry_attempts: 0,
+                            retry_at: None,
+                            snapshot_sha256: None,
+                        }
+                    })
+            })
+            .collect();
+        if added && next.policy.auto_sync_enabled {
+            next.schedule_soon();
+        }
+        if !next.configured() {
+            next.status = SyncStatus::default();
+            next.application_results.clear();
+            next.deferred.clear();
+            next.retry_attempts = 0;
+            next.pending_sync = false;
+        }
         self.save_locked(&next)?;
         *state = next;
         drop(state);
@@ -753,6 +1088,7 @@ impl SyncStore {
         next.items.retain(|item| item.id != id);
         next.deferred.retain(|item| item.id != id);
         next.application_results.remove(id);
+        next.agreed.remove(id);
         if next.items.len() == before {
             return Err(err("SYNC_ITEM_MISSING"));
         }
@@ -781,7 +1117,6 @@ impl SyncStore {
         Ok(self.view())
     }
     pub fn register_application(&self, request: ApplicationRegistration) -> Result<SyncView> {
-        let _operation = self.lock_operation()?;
         self.check_blocked()?;
         if !valid_id(&request.app_id)
             || !valid_id(&request.config_id)
@@ -791,9 +1126,8 @@ impl SyncStore {
             return Err(err("SYNC_APPLICATION"));
         }
         crate::sync_application::validate_interface(&request.sync_interface)?;
-        let item_id = format!("app:{}:{}", request.app_id, request.config_id);
-        let mut item = SyncItem {
-            id: item_id.clone(),
+        let item = SyncItem {
+            id: format!("app:{}:{}", request.app_id, request.config_id),
             label: request.label.trim().into(),
             kind: SyncKind::Application,
             path: None,
@@ -806,6 +1140,11 @@ impl SyncStore {
                 sync_interface: request.sync_interface,
             }),
         };
+        // Keep callback validation and the view's vault reads outside the operation lock.
+        Ok(self.config_view(self.upsert_application(item)?))
+    }
+    fn upsert_application(&self, mut item: SyncItem) -> Result<SyncConfig> {
+        let _operation = self.lock_operation()?;
         let mut state = self.lock_state()?;
         let mut next = state.clone();
         let schedule_registration;
@@ -818,33 +1157,34 @@ impl SyncStore {
             item.enabled = existing.enabled;
             item.auto_sync = existing.auto_sync;
             if *existing == item {
-                drop(state);
-                return Ok(self.view());
+                return Ok(next);
             }
-            schedule_registration = item.enabled
+            let new_callback = existing.application.as_ref().map(|app| &app.sync_interface)
+                != item.application.as_ref().map(|app| &app.sync_interface);
+            let deferred = next.deferred.iter().position(|entry| entry.id == item.id);
+            schedule_registration = new_callback
+                && item.enabled
                 && item.auto_sync
-                && next.deferred.iter().any(|entry| entry.id == item_id);
+                && (deferred.is_some()
+                    || (next.retry_attempts == 0 && next.status.state == SyncState::Success));
+            if let Some(index) = deferred {
+                if new_callback {
+                    next.deferred.remove(index);
+                } else {
+                    next.deferred[index].label.clone_from(&item.label);
+                }
+            }
             *existing = item;
         } else {
             schedule_registration = item.enabled && item.auto_sync;
             next.items.push(item);
         }
-        next.deferred.retain(|deferred| deferred.id != item_id);
-        if schedule_registration && next.policy.auto_sync_enabled && !next.repo.is_empty() {
-            let deadline = chrono::Utc::now() + chrono::Duration::seconds(2);
-            if next
-                .next_sync_at
-                .as_deref()
-                .and_then(|time| bundle::timestamp(time).ok())
-                .is_some_and(|scheduled| scheduled > deadline)
-            {
-                next.next_sync_at = Some(deadline.to_rfc3339());
-            }
+        if schedule_registration && next.policy.auto_sync_enabled && next.configured() {
+            next.schedule_soon();
         }
         self.save_locked(&next)?;
         *state = next;
-        drop(state);
-        Ok(self.view())
+        Ok(state.clone())
     }
     pub fn set_application_auto_sync(&self, app_id: &str, enabled: bool) -> Result<SyncView> {
         if !valid_id(app_id) {
@@ -889,25 +1229,42 @@ impl SyncStore {
         }
     }
     pub fn request_sync_after_config_change(&self) -> Result<bool> {
+        self.request_item_sync(AI_CONFIG_ITEM_ID)
+    }
+    pub fn application_changed(
+        &self,
+        app_id: &str,
+        config_id: &str,
+        updated_at: &str,
+    ) -> Result<bool> {
+        if !valid_id(app_id) || !valid_id(config_id) || bundle::timestamp(updated_at).is_err() {
+            return Err(err("SYNC_APPLICATION"));
+        }
+        self.request_item_sync(&format!("app:{app_id}:{config_id}"))
+    }
+    fn request_item_sync(&self, id: &str) -> Result<bool> {
+        // A save during capture/upload must be able to request a follow-up run.
+        // Only take the state lock, never the active sync's operation lock.
         let mut state = self.lock_state()?;
+        self.check_blocked()?;
+        let item = state
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| err("SYNC_ITEM_MISSING"))?;
         if !state.policy.auto_sync_enabled
-            || state.repo.is_empty()
-            || !state
-                .items
-                .iter()
-                .any(|item| item.kind == SyncKind::AiConfig && item.enabled && item.auto_sync)
+            || !state.configured()
+            || !item.enabled
+            || !item.auto_sync
         {
             return Ok(false);
         }
-        let now = chrono::Utc::now();
-        let desired = now + chrono::Duration::seconds(2);
+        // Identical timestamps do not prove identical bytes on coarse clocks.
         let mut next = state.clone();
         next.pending_sync = true;
-        let earlier = state.next_sync_at.as_deref().is_none_or(|value| {
-            chrono::DateTime::parse_from_rfc3339(value).map_or(true, |deadline| deadline > desired)
-        });
-        if earlier {
-            next.next_sync_at = Some(desired.to_rfc3339());
+        next.schedule_soon();
+        if state.pending_sync && state.next_sync_at == next.next_sync_at {
+            return Ok(true);
         }
         self.save_locked(&next)?;
         *state = next;
@@ -920,12 +1277,20 @@ impl SyncStore {
         let mut state = self.lock_state()?;
         let mut next = state.clone();
         let now = chrono::Utc::now();
-        next.next_sync_at = if next.deferred.is_empty() {
-            next_deadline(&policy, now)
-        } else {
-            retry_deadline(&policy, next.retry_attempts, now)
-        };
         next.policy = policy;
+        if next.pending_sync && next.policy.auto_sync_enabled && next.configured() {
+            next.schedule_soon();
+        } else {
+            next.next_sync_at = next_deadline(&next.policy, now);
+        }
+        if next.retry_attempts > 0 && !next.repo.is_empty() {
+            next.repository_retry_at = retry_deadline(&next.policy, next.retry_attempts, now);
+        }
+        for target in &mut next.backup_targets {
+            if target.retry_attempts > 0 {
+                target.retry_at = retry_deadline(&next.policy, target.retry_attempts, now);
+            }
+        }
         prune_records(&mut next, chrono::Utc::now());
         self.save_locked(&next)?;
         *state = next;
@@ -981,28 +1346,38 @@ impl SyncStore {
                 false
             }
         };
-        if due
-            && (state.repo.is_empty()
-                || !state
-                    .items
-                    .iter()
-                    .any(|item| item.enabled && item.auto_sync))
+        let retry = retry_due(state.repository_retry_at.as_deref(), now)
+            || state
+                .backup_targets
+                .iter()
+                .any(|target| retry_due(target.retry_at.as_deref(), now));
+        if !due && !retry {
+            return Ok(None);
+        }
+        if !state.configured()
+            || !state
+                .items
+                .iter()
+                .any(|item| item.enabled && item.auto_sync)
         {
             // Automatic sync is on by default. Before a target is saved, keep
             // rescheduling instead of recording a failure on every interval.
             let mut next = state.clone();
             next.next_sync_at = next_deadline(&next.policy, now);
             next.pending_sync = false;
+            next.repository_retry_at = None;
+            next.retry_attempts = 0;
+            for target in &mut next.backup_targets {
+                target.retry_at = None;
+                target.retry_attempts = 0;
+            }
             self.save_locked(&next)?;
             *state = next;
             return Ok(None);
         }
         drop(state);
-        if due {
-            self.run_locked(SyncTrigger::Scheduled, now, None).map(Some)
-        } else {
-            Ok(None)
-        }
+        self.run_locked(SyncTrigger::Scheduled, now, None, !due)
+            .map(Some)
     }
     pub fn run_scheduled(&self) -> Result<Option<SyncView>> {
         self.run_due_sync(chrono::Utc::now())
@@ -1013,7 +1388,7 @@ impl SyncStore {
     fn is_sync_due(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
         self.state.lock().is_ok_and(|state| {
             state.policy.auto_sync_enabled
-                && state.next_sync_at.as_deref().is_none_or(|value| {
+                && state.next_run().as_deref().is_none_or(|value| {
                     chrono::DateTime::parse_from_rfc3339(value)
                         .is_ok_and(|deadline| deadline <= now)
                 })
@@ -1024,7 +1399,7 @@ impl SyncStore {
     }
     pub fn run_sync_with_trigger(&self, trigger: SyncTrigger) -> Result<SyncView> {
         let _operation = self.lock_operation()?;
-        self.run_locked(trigger, chrono::Utc::now(), None)
+        self.run_locked(trigger, chrono::Utc::now(), None, false)
     }
     pub fn run_application(&self, app_id: &str, trigger: SyncTrigger) -> Result<SyncView> {
         if !valid_id(app_id) {
@@ -1048,17 +1423,28 @@ impl SyncStore {
             return Err(err("SYNC_DISABLED"));
         }
         drop(state);
-        self.run_locked(trigger, chrono::Utc::now(), Some(app_id))
+        self.run_locked(trigger, chrono::Utc::now(), Some(app_id), false)
     }
     fn run_locked(
         &self,
         trigger: SyncTrigger,
         now: chrono::DateTime<chrono::Utc>,
         app_id: Option<&str>,
+        retry_only: bool,
     ) -> Result<SyncView> {
         self.check_blocked()?;
-        let items: Vec<_> = self
-            .lock_state()?
+        let mut state = self.lock_state()?;
+        let repository = !state.repo.is_empty()
+            && (!retry_only || retry_due(state.repository_retry_at.as_deref(), now));
+        let check_unchanged = trigger == SyncTrigger::Scheduled && app_id.is_none() && !retry_only;
+        let mut targets: Vec<_> = state
+            .backup_targets
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| !retry_only || retry_due(target.retry_at.as_deref(), now))
+            .map(|(index, target)| (index, target.clone()))
+            .collect();
+        let items: Vec<_> = state
             .items
             .iter()
             .filter(|item| {
@@ -1068,255 +1454,269 @@ impl SyncStore {
             })
             .cloned()
             .collect();
-        self.running.store(true, Ordering::SeqCst);
-        let prepare = (|| {
-            let mut state = self.lock_state()?;
-            let mut next = state.clone();
-            next.active_record = Some(SyncRecord {
-                id: random_id(),
-                app_id: app_id.map(str::to_owned),
-                started_at: now.to_rfc3339(),
-                completed_at: now.to_rfc3339(),
-                trigger,
-                state: SyncState::Error,
-                repo: next.repo.clone(),
-                item_count: 0,
-                uploaded_count: 0,
-                downloaded_count: 0,
-                conflict_count: 0,
-                error_code: Some("SYNC_INTERRUPTED".into()),
-                remote_sha: None,
-            });
-            if app_id.is_none() {
-                next.next_sync_at = next_deadline(&next.policy, now);
-                next.pending_sync = false;
-            }
-            next.status.state = SyncState::Running;
-            self.save_locked(&next)?;
-            *state = next;
-            Ok(())
-        })();
-        if let Err(error) = prepare {
-            self.running.store(false, Ordering::SeqCst);
-            return Err(error);
+        let mut next = state.clone();
+        next.active_record = Some(SyncRecord {
+            id: random_id(),
+            app_id: app_id.map(str::to_owned),
+            started_at: now.to_rfc3339(),
+            completed_at: now.to_rfc3339(),
+            trigger,
+            state: SyncState::Error,
+            repo: if repository {
+                next.repo.clone()
+            } else {
+                String::new()
+            },
+            item_count: 0,
+            uploaded_count: 0,
+            downloaded_count: 0,
+            conflict_count: 0,
+            error_code: Some("SYNC_INTERRUPTED".into()),
+            remote_sha: None,
+        });
+        if app_id.is_none() && !retry_only {
+            next.next_sync_at = next_deadline(&next.policy, now);
+            next.pending_sync = false;
         }
-        let result = self.run_sync_inner(&items);
-        let completed = chrono::Utc::now().max(now);
-        // An application excluded from automatic retries still needs a truthful
-        // result for its own manual run; only retryable entries go to `deferred`.
-        // Attribution is exact only for application-scoped runs.
-        let manual_failure = if app_id.is_some() {
-            result.as_ref().ok().and_then(|outcome| {
-                outcome.deferred.iter().find(|entry| {
-                    items
-                        .iter()
-                        .any(|item| item.id == entry.id && !item.auto_sync)
-                })
-            })
+        next.status.state = SyncState::Running;
+        next.status.message = "Sync in progress.".into();
+        self.save_locked(&next)?;
+        *state = next;
+        drop(state);
+        let secret = if items.is_empty() || (!repository && targets.is_empty()) {
+            Err(err("SYNC_NOT_CONFIGURED"))
         } else {
-            None
+            self.secrets.get(SYNC_PASSWORD_ACCOUNT).and_then(|secret| {
+                secret
+                    .map(Zeroizing::new)
+                    .ok_or_else(|| err("SYNC_NOT_CONFIGURED"))
+            })
         };
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(mut record) = state.active_record.take() {
-                record.completed_at = completed.to_rfc3339();
-                record.state = if result.is_ok() && manual_failure.is_none() {
-                    SyncState::Success
-                } else {
-                    SyncState::Error
+        let result = secret.as_ref().map_err(Clone::clone).and_then(|secret| {
+            if repository {
+                self.sync_repository(&items, secret)
+            } else {
+                Ok(self.capture_backups(&items))
+            }
+        });
+        let mut skipped = None;
+        let mut snapshot_sha256 = None;
+        let writes = if targets.is_empty() {
+            Vec::new()
+        } else {
+            // A primary fetch, credential or merge error must not suppress local backups.
+            let files = secret.as_ref().map_err(Clone::clone).and_then(|secret| {
+                let fallback;
+                let snapshot = match &result {
+                    Ok(snapshot) => snapshot,
+                    Err(_) => {
+                        fallback = self.capture_backups(&items);
+                        &fallback
+                    }
                 };
-                record.error_code = manual_failure
-                    .map(|failure| failure.reason.clone())
-                    .or_else(|| result.as_ref().err().map(|error| error.code.clone()));
-                if result.is_ok() && manual_failure.is_none() {
-                    record.remote_sha = state.status.remote_sha.clone();
+                skipped = snapshot.deferred.first().map(|issue| err(&issue.reason));
+                let groups = snapshot.backup_groups()?;
+                if groups.is_empty() {
+                    return Err(skipped.take().unwrap_or_else(|| err("BACKUP_FILES")));
                 }
-                state.records.insert(0, record);
-            }
-            match &result {
-                Ok(outcome) => {
-                    state
-                        .deferred
-                        .retain(|entry| !items.iter().any(|item| item.id == entry.id));
-                    state.deferred.extend(
-                        outcome
-                            .deferred
-                            .iter()
-                            .filter(|entry| {
-                                items
-                                    .iter()
-                                    .any(|item| item.id == entry.id && item.auto_sync)
-                            })
-                            .cloned(),
-                    );
-                    for (id, updated_at) in &outcome.application_versions {
-                        state.application_results.insert(
-                            id.clone(),
-                            ApplicationSyncResult {
-                                updated_at: Some(updated_at.clone()),
-                                last_synced_at: Some(completed.to_rfc3339()),
-                                error_code: None,
-                            },
-                        );
-                    }
-                    for issue in &outcome.deferred {
-                        state
-                            .application_results
-                            .entry(issue.id.clone())
-                            .or_default()
-                            .error_code = Some(issue.reason.clone());
+                if check_unchanged && result.is_ok() && skipped.is_none() {
+                    bundle::retain_changed_targets(&mut targets, &groups, secret);
+                    if targets.is_empty() {
+                        return Ok(Vec::new());
                     }
                 }
-                Err(error) => {
-                    for item in items
+                let files: Vec<_> = groups
+                    .into_iter()
+                    .map(|(name, items)| {
+                        Ok((name, bundle::encode_bundle(secret, items)?.into_bytes()))
+                    })
+                    .collect::<Result<_>>()?;
+                if app_id.is_none()
+                    && skipped.is_none()
+                    && targets
                         .iter()
-                        .filter(|item| item.kind == SyncKind::Application)
-                    {
-                        state
-                            .application_results
-                            .entry(item.id.clone())
-                            .or_default()
-                            .error_code = Some(error.code.clone());
-                    }
-                    if error.code == "SYNC_NOT_CONFIGURED" {
-                        state
-                            .deferred
-                            .retain(|entry| !items.iter().any(|item| item.id == entry.id));
-                    }
+                        .any(|(_, target)| target.view.kind == "local")
+                {
+                    snapshot_sha256 = Some(bundle::backup_sha256(&files));
                 }
-            }
-            let retrying = match &result {
-                Ok(_) => !state.deferred.is_empty(),
-                Err(error) => transient_failure(&error.code),
-            };
+                Ok(files)
+            });
+            write_backups(&targets, files)
+        };
+        drop(secret);
+        let completed = chrono::Utc::now().max(now);
+        let failure = result.as_ref().err().cloned().or_else(|| {
+            writes
+                .iter()
+                .find_map(|(_, write)| write.as_ref().err().cloned())
+        });
+        let outcome = result.as_ref().ok();
+        let deferred = outcome.map_or(&[][..], |snapshot| snapshot.deferred.as_slice());
+        let attempt_error = failure
+            .as_ref()
+            .or(skipped.as_ref())
+            .map(|error| error.code.as_str())
+            .or_else(|| outcome.and_then(bundle::SyncResult::empty_error))
+            .or_else(|| {
+                app_id
+                    .and(deferred.first())
+                    .map(|issue| issue.reason.as_str())
+            });
+        {
+            let mut state = self.lock_state()?;
             let policy = state.policy.clone();
-            // An application's manual action must not postpone other applications.
-            if app_id.is_none() {
+            let timestamp = completed.to_rfc3339();
+            state.record_backups(
+                &writes,
+                skipped.as_ref(),
+                snapshot_sha256.as_deref(),
+                app_id.is_some(),
+                completed,
+            );
+            if repository {
+                state.record_repository(&result);
+            }
+            let mut record = state
+                .active_record
+                .take()
+                .ok_or_else(|| err("SYNC_STATE"))?;
+            if let Some(snapshot) = outcome {
+                record.item_count = snapshot.item_count;
+                record.uploaded_count = if repository {
+                    snapshot.uploaded_count
+                } else if writes.iter().any(|(_, write)| write.is_ok()) {
+                    snapshot.item_count
+                } else {
+                    0
+                };
+                record.downloaded_count = snapshot.downloaded_count;
+                record.conflict_count = snapshot.conflict_count;
+                record.remote_sha = snapshot.remote.sha.clone();
+            }
+            record.completed_at = timestamp.clone();
+            record.error_code = attempt_error.map(str::to_owned);
+            if record.error_code.is_none() {
+                record.state = SyncState::Success;
+            }
+            let outstanding = record
+                .error_code
+                .as_ref()
+                .or(state.repository_error.as_ref())
+                .or_else(|| {
+                    state
+                        .backup_targets
+                        .iter()
+                        .find_map(|target| target.view.error_code.as_ref())
+                })
+                .cloned();
+            state.status.state = if outstanding.is_some() {
+                SyncState::Error
+            } else {
+                SyncState::Success
+            };
+            state.status.item_count = record.item_count;
+            let previous_success = state.status.last_synced_at.clone();
+            state.status.message = if let Some(code) = &outstanding {
+                sync_error(code).to_string()
+            } else {
+                state.status.last_synced_at = Some(timestamp.clone());
+                if !repository && writes.is_empty() {
+                    format!("Verified local backups for {} item(s).", record.item_count)
+                } else {
+                    format!(
+                        "Synced {} item(s). Deferred {}.",
+                        record.item_count,
+                        deferred.len()
+                    )
+                }
+            };
+            let record_id = record.id.clone();
+            state.records.insert(0, record);
+            if repository || state.repo.is_empty() {
+                let item_error = if repository {
+                    result.as_ref().err()
+                } else {
+                    failure.as_ref()
+                };
+                state.record_items(&items, &result, item_error, &timestamp);
+            }
+            if app_id.is_none() && repository {
+                // A previous callback failure must not turn a permanent error or
+                // an uncertain AI commit into an immediate repository retry.
+                let retrying = match &result {
+                    Ok(_) => !state.deferred.is_empty(),
+                    Err(error) => transient_failure(&error.code),
+                };
                 state.retry_attempts = if retrying {
                     state.retry_attempts.saturating_add(1)
                 } else {
                     0
                 };
-                state.next_sync_at = if state.pending_sync {
-                    // A save landed during this attempt. Run once more soon so
-                    // the new configuration is uploaded, then resume the interval.
-                    state.pending_sync = false;
-                    Some((completed + chrono::Duration::seconds(2)).to_rfc3339())
-                } else if retrying {
+                state.repository_retry_at = if retrying {
                     retry_deadline(&policy, state.retry_attempts, completed)
+                } else {
+                    None
+                };
+            }
+            if app_id.is_none() && !retry_only {
+                state.next_sync_at = if state.pending_sync && policy.auto_sync_enabled {
+                    Some((completed + chrono::Duration::seconds(2)).to_rfc3339())
                 } else {
                     next_deadline(&policy, completed)
                 };
             }
             prune_records(&mut state, chrono::Utc::now());
-            if self.save_locked(&state).is_err() {
+            if let Err(error) = self.save_locked(&state) {
                 self.warn_status_save();
+                for (index, _) in &writes {
+                    state.backup_targets[*index].snapshot_sha256 = None;
+                }
+                state.status.state = SyncState::Error;
+                state.status.last_synced_at = previous_success;
+                state.status.message = error.to_string();
+                if let Some(record) = state
+                    .records
+                    .iter_mut()
+                    .find(|record| record.id == record_id)
+                {
+                    record.state = SyncState::Error;
+                    record.error_code = Some(error.code.clone());
+                }
+                if app_id.is_none()
+                    && policy.auto_sync_enabled
+                    && !writes.iter().any(|(_, write)| {
+                        write
+                            .as_ref()
+                            .is_err_and(|error| error.code == BACKUP_COMMIT_UNCERTAIN)
+                    })
+                {
+                    state.next_sync_at = retry_deadline(&policy, 1, completed);
+                }
+                return Err(error);
             }
         }
-        self.running.store(false, Ordering::SeqCst);
-        result.map(|_| self.view())
+        // Application clients read callback failures from their own result in the view.
+        if let Some(code) = attempt_error {
+            if app_id.is_none() || deferred.is_empty() {
+                return Err(sync_error(code));
+            }
+        }
+        Ok(self.view())
     }
-    fn run_sync_inner(&self, items: &[SyncItem]) -> Result<bundle::SyncResult> {
-        self.check_blocked()?;
+    fn sync_repository(&self, items: &[SyncItem], secret: &str) -> Result<bundle::SyncResult> {
         let (provider, repo, git_branch) = {
             let state = self.lock_state()?;
             (state.provider, state.repo.clone(), state.git_branch.clone())
         };
-        if repo.is_empty() {
-            return self.fail_sync(err("SYNC_NOT_CONFIGURED"));
-        }
-        if items.is_empty() {
-            return self.fail_sync(err("SYNC_NOT_CONFIGURED"));
-        }
-        let token = match if provider == SyncProvider::Github {
-            self.secrets.get(GITHUB_TOKEN_ACCOUNT)
+        let token = if provider == SyncProvider::Github {
+            self.secrets
+                .get(GITHUB_TOKEN_ACCOUNT)?
+                .map(Zeroizing::new)
+                .ok_or_else(|| err("SYNC_NOT_CONFIGURED"))?
         } else {
-            Ok(Some(String::new()))
-        } {
-            Ok(Some(token)) => Zeroizing::new(token),
-            Ok(None) => return self.fail_sync(err("SYNC_NOT_CONFIGURED")),
-            Err(error) => return self.fail_sync(error),
+            Zeroizing::new(String::new())
         };
-        let password = match self.secrets.get(SYNC_PASSWORD_ACCOUNT) {
-            Ok(Some(password)) => Zeroizing::new(password),
-            Ok(None) => return self.fail_sync(err("SYNC_NOT_CONFIGURED")),
-            Err(error) => return self.fail_sync(error),
-        };
-        self.set_status(SyncStatus {
-            state: SyncState::Running,
-            last_synced_at: self.last_synced_at(),
-            message: "Sync in progress.".into(),
-            item_count: items.len(),
-            remote_path: SYNC_REMOTE_PATH.into(),
-            remote_sha: None,
-            remote_url: None,
-        });
-        let outcome = match self.synchronize_target(
-            provider,
-            &repo,
-            &git_branch,
-            token.as_str(),
-            password.as_str(),
-            items,
-        ) {
-            Ok(outcome) => outcome,
-            Err(error) => return self.fail_sync(error),
-        };
-        if let Some(record) = self.lock_state()?.active_record.as_mut() {
-            record.item_count = outcome.item_count;
-            record.uploaded_count = outcome.uploaded_count;
-            record.downloaded_count = outcome.downloaded_count;
-            record.conflict_count = outcome.conflict_count;
-        }
-        self.set_status(SyncStatus {
-            state: SyncState::Success,
-            last_synced_at: Some(chrono::Utc::now().to_rfc3339()),
-            message: if outcome.deferred.is_empty() {
-                format!("Synced {} item(s).", outcome.item_count)
-            } else {
-                format!(
-                    "Synced {} item(s); {} waiting for automatic retry.",
-                    outcome.item_count,
-                    outcome.deferred.len()
-                )
-            },
-            item_count: outcome.item_count,
-            remote_path: SYNC_REMOTE_PATH.into(),
-            remote_sha: outcome.remote.sha.clone(),
-            remote_url: outcome.remote.url.clone(),
-        });
-        Ok(outcome)
-    }
-    fn fail_sync<T>(&self, error: Error) -> Result<T> {
-        self.set_status(SyncStatus {
-            state: SyncState::Error,
-            last_synced_at: self.last_synced_at(),
-            message: format!("{}: {}", error.code, error.message),
-            item_count: 0,
-            remote_path: SYNC_REMOTE_PATH.into(),
-            remote_sha: None,
-            remote_url: None,
-        });
-        Err(error)
-    }
-    fn last_synced_at(&self) -> Option<String> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|state| state.status.last_synced_at.clone())
-    }
-    fn set_status(&self, status: SyncStatus) {
-        let mut warning = None;
-        if let Ok(mut state) = self.state.lock() {
-            state.status = status;
-            if let Err(error) = self.save_locked(&state) {
-                warning = Some(format!("SYNC_STATUS_SAVE: {}", error.message));
-            }
-        }
-        if let Some(warning) = warning {
-            if let Ok(mut warnings) = self.warnings.lock() {
-                push_unique(&mut warnings, &warning);
-            }
-        }
+        self.synchronize_target(provider, &repo, &git_branch, &token, secret, items)
     }
     fn warn_status_save(&self) {
         if let Ok(mut warnings) = self.warnings.lock() {
@@ -1348,6 +1748,9 @@ impl SyncStore {
             fs::create_dir_all(parent).map_err(|_| err("IO"))?;
         }
         let bytes = serde_json::to_vec_pretty(state).map_err(|_| err("SYNC_CONFIG"))?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(err("SYNC_FILE_TOO_LARGE"));
+        }
         write_atomic(&self.path, &bytes)?;
         if let Ok(mut blocked) = self.blocked.lock() {
             *blocked = None;
@@ -1362,12 +1765,58 @@ struct RemoteFile {
     url: Option<String>,
 }
 
+fn write_backups(
+    targets: &[(usize, BackupState)],
+    files: Result<Vec<(String, Vec<u8>)>>,
+) -> Vec<(usize, Result<()>)> {
+    let files = match files {
+        Ok(files) => files,
+        Err(error) => {
+            return targets
+                .iter()
+                .map(|(index, _)| (*index, Err(error.clone())))
+                .collect()
+        }
+    };
+    let mut results = Vec::with_capacity(targets.len());
+    for batch in targets.chunks(4) {
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = batch
+                .iter()
+                .map(|(index, target)| {
+                    let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                        sync_directory::write_backup(
+                            &target.view.kind,
+                            &target.view.location,
+                            &files,
+                        )
+                        .map_err(sync_error)
+                    });
+                    (*index, worker)
+                })
+                .collect();
+            for (index, worker) in workers {
+                let result = worker
+                    .ok()
+                    .and_then(|worker| worker.join().ok())
+                    .unwrap_or_else(|| Err(err("BACKUP_IO")));
+                results.push((index, result));
+            }
+        });
+    }
+    results
+}
+
 fn load_config(path: &Path) -> (SyncConfig, Vec<String>, Option<String>) {
     let default = SyncConfig {
         schema_version: SYNC_SCHEMA_VERSION,
         provider: SyncProvider::default(),
         git_branch: default_git_branch(),
         repo: String::new(),
+        backup_targets: Vec::new(),
+        agreed: BTreeMap::new(),
+        repository_error: None,
+        repository_retry_at: None,
         items: default_items(),
         status: SyncStatus::default(),
         policy: SyncPolicy::default(),
@@ -1384,6 +1833,11 @@ fn load_config(path: &Path) -> (SyncConfig, Vec<String>, Option<String>) {
         Ok(Some(bytes)) => match serde_json::from_slice::<SyncConfig>(&bytes) {
             Ok(config) if config.schema_version == SYNC_SCHEMA_VERSION && validate_policy(&config.policy).is_ok()
                 && git::validate_branch(&config.git_branch).is_ok()
+                && config.backup_targets.iter().all(|target| match target.view.kind.as_str() {
+                    "local" => Path::new(&target.view.location).is_absolute(),
+                    "ssh" => sync_directory::validate("ssh", &target.view.location).is_ok(),
+                    _ => false,
+                })
                 && (config.repo.is_empty() || normalize_target(config.provider, &config.repo).is_ok()) => (config, vec![], None),
             _ => (
                 default,
@@ -1459,7 +1913,7 @@ fn retry_deadline(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<String> {
     policy.auto_sync_enabled.then(|| {
-        let exponent = attempts.saturating_sub(1).min(4);
+        let exponent = attempts.saturating_sub(1).min(3);
         let delay = 60i64
             .saturating_mul(1i64 << exponent)
             .min(i64::from(policy.sync_interval_minutes) * 60)
@@ -1474,6 +1928,13 @@ fn transient_failure(code: &str) -> bool {
             | "GITHUB_TIMEOUT"
             | "GITHUB_SERVER"
             | "GITHUB_RATE_LIMIT"
+            | "GITHUB_CONFLICT"
+            | "GITHUB_REJECTED"
+            | "GIT_CONFLICT"
+            | "SYNC_LOCAL_CHANGED"
+            | "SYNC_APPLICATION_OFFLINE"
+            | "SYNC_CALLBACK"
+            | "LOCK_TIMEOUT"
             | "GIT_TIMEOUT"
             | "GIT_READ"
             | "GIT_WRITE"
@@ -1807,7 +2268,7 @@ mod tests {
         assert!(sync.view().items[0].enabled);
     }
 
-    fn setup_sync() -> (tempfile::TempDir, Arc<Store>, SyncStore) {
+    pub(super) fn setup_sync() -> (tempfile::TempDir, Arc<Store>, SyncStore) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let store = Arc::new(Store::new(root.join("ai.yml"), Arc::new(UnusedVault)));
@@ -1909,6 +2370,86 @@ mod tests {
     }
 
     #[test]
+    fn application_changes_use_the_manager_deadline_and_respect_automation() {
+        let (_directory, _store, sync) = setup_sync();
+        sync.lock_state().unwrap().repo = "example/configs".into();
+        let registration = ApplicationRegistration {
+            app_id: "archive-desk".into(),
+            app_name: "Archive Desk".into(),
+            config_id: "preferences".into(),
+            label: "Portable preferences".into(),
+            enabled: true,
+            sync_interface: SyncInterface {
+                socket_path: sync
+                    .path
+                    .with_file_name("archive.sock")
+                    .to_str()
+                    .unwrap()
+                    .into(),
+                path: "/config".into(),
+            },
+        };
+        let first = sync.register_application(registration.clone()).unwrap();
+        let deadline = first.next_sync_at.as_deref().unwrap();
+        assert!(
+            bundle::timestamp(deadline).unwrap()
+                <= chrono::Utc::now() + chrono::Duration::seconds(2)
+        );
+        let id = &first.items[1].id;
+        let change =
+            || sync.application_changed("archive-desk", "preferences", "2025-01-01T00:00:01Z");
+        assert_eq!(
+            sync.application_changed("archive-desk", "preferences", "invalid")
+                .unwrap_err()
+                .code,
+            "SYNC_APPLICATION"
+        );
+        assert_eq!(
+            sync.application_changed("archive-desk", "missing", deadline)
+                .unwrap_err()
+                .code,
+            "SYNC_ITEM_MISSING"
+        );
+        sync.set_item_enabled(AI_CONFIG_ITEM_ID, false).unwrap();
+        sync.set_item_enabled(id, false).unwrap();
+        assert!(!change().unwrap());
+        sync.set_item_enabled(id, true).unwrap();
+        sync.set_application_auto_sync("archive-desk", false)
+            .unwrap();
+        assert!(!change().unwrap());
+        sync.set_application_auto_sync("archive-desk", true)
+            .unwrap();
+        sync.save_policy(SyncPolicy {
+            auto_sync_enabled: false,
+            ..SyncPolicy::default()
+        })
+        .unwrap();
+        assert!(!change().unwrap());
+        let later = sync
+            .save_policy(SyncPolicy::default())
+            .unwrap()
+            .next_sync_at;
+        assert_eq!(
+            sync.register_application(registration)
+                .unwrap()
+                .next_sync_at,
+            later
+        );
+        let _running = sync.operation.lock().unwrap();
+        assert!(change().unwrap());
+        let scheduled = sync.view().next_sync_at;
+        assert!(
+            bundle::timestamp(scheduled.as_deref().unwrap()).unwrap()
+                < bundle::timestamp(later.as_deref().unwrap()).unwrap()
+        );
+        assert!(change().unwrap());
+        let state = sync.lock_state().unwrap();
+        assert!(state.pending_sync);
+        assert_eq!(state.next_sync_at, scheduled);
+        assert!(state.records.is_empty());
+    }
+
+    #[test]
     fn legacy_settings_keep_github_defaults_and_git_target_survives_restart() {
         let (_directory, store, sync) = setup_sync();
         sync.save_settings(
@@ -1988,6 +2529,28 @@ mod tests {
         let first = sync.register_application(request.clone()).unwrap();
         assert!(first.items[1].auto_sync);
         let deadline = first.next_sync_at.clone();
+        assert!(bundle::timestamp(deadline.as_deref().unwrap()).unwrap() < later);
+        {
+            let mut state = sync.lock_state().unwrap();
+            state.next_sync_at = Some(later.to_rfc3339());
+            state
+                .deferred
+                .push(item_issue(&first.items[1], "SYNC_APPLICATION_OFFLINE"));
+        }
+        let mut refreshed = request.clone();
+        refreshed.label = "Portable preferences".into();
+        let renamed = sync.register_application(refreshed.clone()).unwrap();
+        assert_eq!(renamed.next_sync_at, Some(later.to_rfc3339()));
+        assert_eq!(renamed.deferred[0].label, refreshed.label);
+        refreshed.sync_interface.socket_path = sync
+            .path
+            .with_file_name("next.sock")
+            .to_str()
+            .unwrap()
+            .into();
+        let replaced = sync.register_application(refreshed).unwrap();
+        assert!(replaced.deferred.is_empty());
+        let deadline = replaced.next_sync_at;
         assert!(bundle::timestamp(deadline.as_deref().unwrap()).unwrap() < later);
         sync.set_item_enabled(&first.items[1].id, false).unwrap();
         sync.set_application_auto_sync("editor", false).unwrap();
@@ -2374,6 +2937,7 @@ mod tests {
                     serde_json::from_str(put_request.split_once("\r\n\r\n").unwrap().1).unwrap();
                 remote_content = body["content"].as_str().unwrap().into();
                 if attempt == 0 {
+                    assert!(server_sync.request_sync_after_config_change().unwrap());
                     assert!(body.get("sha").is_none());
                 } else {
                     assert_eq!(body["sha"], "remote-sha");
@@ -2414,6 +2978,11 @@ mod tests {
         });
         let view = sync.run_sync().unwrap();
         assert_eq!(view.status.state, SyncState::Success);
+        assert!(sync.lock_state().unwrap().pending_sync);
+        let follow_up = sync.save_policy(view.policy).unwrap().next_sync_at;
+        assert_eq!(follow_up, view.next_sync_at);
+        let reopened = SyncStore::new(sync_path.clone(), sync.store.clone(), sync.secrets.clone());
+        assert_eq!(reopened.view().next_sync_at, follow_up);
         assert_eq!(view.status.item_count, 2);
         assert_eq!(view.status.remote_sha.as_deref(), Some("remote-sha"));
         assert_eq!(
@@ -2422,6 +2991,7 @@ mod tests {
         );
         fs::write(&third_party, r#"{"theme":"light"}"#).unwrap();
         assert_eq!(sync.run_sync().unwrap().status.state, SyncState::Success);
+        assert!(!sync.lock_state().unwrap().pending_sync);
         assert_eq!(sync.run_sync().unwrap_err().code, "GITHUB_AUTH");
         assert_eq!(sync.view().status.state, SyncState::Error);
         assert!(sync.view().status.last_synced_at.is_some());

@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import TitleBar from "./TitleBar";
 import SettingsSection from "./SettingsSection";
-import SyncPanels, { EMPTY_APPLICATION, deferredReason, policyDraftOf, repositoryCode, type ApplicationDraft, type PolicyDraft, type SyncTab } from "./SyncPanels";
+import ModelControls from "./ModelControls";
+import { backupTargetsOf, canRunDirectoryBackup } from "./BackupTargets";
+import SyncPanels, { EMPTY_APPLICATION, deferredReason, policyDraftOf, repositoryCode, repositoryConfigured, type ApplicationDraft, type PolicyDraft, type SyncTab } from "./SyncPanels";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { backupTargetErrorText, backupTargetsCopy } from "./backupTargetsCopy";
 import { messages } from "./i18n";
 import type {
   ConfigView,
@@ -127,6 +130,10 @@ export default function App() {
   // True when the file changed under an unsaved, conflicting draft. Saving would
   // overwrite an external edit the user has not seen, so reload/discard is required.
   const [configStale, setConfigStale] = useState(false);
+  const [modelBusy, setModelBusy] = useState(false);
+  const [modelDraftDirty, setModelDraftDirty] = useState(false);
+  const [modelEditorVersion, setModelEditorVersion] = useState(0);
+  const [modelConfigVersion, setModelConfigVersion] = useState(0);
   const saveRef = useRef<HTMLButtonElement>(null);
   const [settings, setSettings] = useState<Settings | null>(null),
     [settingsBase, setSettingsBase] = useState<Settings | null>(null),
@@ -138,6 +145,8 @@ export default function App() {
     [syncToken, setSyncToken] = useState(""),
     [syncPassword, setSyncPassword] = useState("");
   const [syncBusy, setSyncBusy] = useState(false);
+  const [backupTargetsDirty, setBackupTargetsDirty] = useState(false);
+  const [backupTargetsVersion, setBackupTargetsVersion] = useState(0);
   const [archivePassword, setArchivePassword] = useState("");
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [repositoryProbe, setRepositoryProbe] = useState<RepositoryProbeResult | null>(null);
@@ -162,17 +171,18 @@ export default function App() {
     [settingsError, setSettingsError] = useState(false);
   const [confirmation, setConfirmation] = useState<{
     message: string;
+    actionLabel?: string;
   } | null>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const confirmationPending = useRef<((value: boolean) => void) | null>(null);
   const confirmationTrigger = useRef<HTMLElement | null>(null);
-  function confirm(message: string) {
+  function confirm(message: string, actionLabel?: string) {
     if (confirmationPending.current) return Promise.resolve(false);
     confirmationTrigger.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     return new Promise<boolean>((resolve) => {
       confirmationPending.current = resolve;
-      setConfirmation({ message });
+      setConfirmation({ message, actionLabel });
     });
   }
   function resolveConfirmation(value: boolean) {
@@ -207,6 +217,8 @@ export default function App() {
   const syncSettingsDirty =
     !!sync && (syncRepo.trim() !== sync.repo || syncProvider !== (sync.provider ?? "github") ||
       syncBranch.trim() !== (sync.git_branch ?? "main") || !!syncToken || !!syncPassword);
+  const hasBackupTargets = !!sync && backupTargetsOf(sync).length > 0;
+  const canDisconnectPrimary = !!sync?.repo && hasBackupTargets;
   const applicationDirty = Object.keys(EMPTY_APPLICATION).some((field) =>
     applicationDraft[field as keyof ApplicationDraft] !== EMPTY_APPLICATION[field as keyof ApplicationDraft]);
   const policyBase = policyDraftOf(sync?.policy);
@@ -214,12 +226,15 @@ export default function App() {
   const policyDirty = policy.auto_sync_enabled !== policyBase.auto_sync_enabled ||
     policy.sync_interval_minutes !== policyBase.sync_interval_minutes ||
     policy.history_retention_days !== policyBase.history_retention_days;
-  const dirty = configDirty || settingsDirty || syncSettingsDirty || applicationDirty || policyDirty;
-  const uiBusy = busy || settingsBusy || syncBusy;
+  const dirty = configDirty || modelDraftDirty || settingsDirty || syncSettingsDirty || backupTargetsDirty || applicationDirty || policyDirty;
+  const uiBusy = busy || settingsBusy || syncBusy || modelBusy;
+  const configEditorBusy = uiBusy || modelDraftDirty;
+  const legacyKeyRequired = endpoint === "openai" && !config?.key_present && !config?.configured;
   // The agent-change listener is installed once. These refs let it read the
   // newest baseline/dirty state without re-subscribing or capturing a stale draft.
   const configRef = useRef<ConfigView | null>(null);
   const configDirtyRef = useRef(false);
+  const compatibilityReadVersion = useRef(0);
   const syncSettingsDirtyRef = useRef(false);
   const languageRef = useRef<Language>(language);
   const endpointRef = useRef<EndpointKind>(endpoint);
@@ -244,6 +259,8 @@ export default function App() {
   }
   function errorText(error: unknown) {
     const code = codeOf(error);
+    const backupError = backupTargetErrorText(code.toUpperCase(), language);
+    if (backupError) return backupError;
     const specific: Record<string, string> = {
       io: t.ioError,
       lock_timeout: t.lockError,
@@ -276,6 +293,7 @@ export default function App() {
       sync_application_network: t.applicationFailed,
       sync_application_offline: t.syncApplicationOffline,
       sync_archive: t.syncArchiveInvalid,
+      sync_bundle: t.syncBundleInvalid,
       sync_decrypt: t.syncArchivePasswordInvalid,
       sync_application_response: t.applicationFailed,
       sync_application_conflict: t.conflictError,
@@ -346,11 +364,20 @@ export default function App() {
     clearRepositoryProbe();
     setter(value);
   }
+  function discardBackupTargets() {
+    if (!backupTargetsDirty) return;
+    setBackupTargetsVersion((version) => version + 1);
+    setBackupTargetsDirty(false);
+  }
   function restore() {
     if (config) setDraft(config);
     setKey("");
     setProbe(null);
     setConfigStale(false);
+    if (modelDraftDirty) {
+      setModelEditorVersion((version) => version + 1);
+      setModelDraftDirty(false);
+    }
     if (settingsBase) {
       setSettings(settingsBase);
       setLanguage(settingsBase.language);
@@ -361,6 +388,7 @@ export default function App() {
     clearRepositoryProbe();
     setSyncToken("");
     setSyncPassword("");
+    discardBackupTargets();
     setApplicationDraft(EMPTY_APPLICATION);
     setPolicyDraft(null);
   }
@@ -377,20 +405,37 @@ export default function App() {
       setSyncBusy(false);
     }
   }
-  async function saveSyncSettings() {
-    if (!sync || uiBusy) return;
+  async function saveSyncSettings(action: "save" | "disconnect") {
+    if (!sync || uiBusy || confirmationPending.current) return;
+    const disconnectPrimary = action === "disconnect";
+    const copy = backupTargetsCopy[language];
+    const repo = syncRepo.trim();
+    if (disconnectPrimary) {
+      if (!canDisconnectPrimary || sync.running) return;
+      const message = syncSettingsDirty ? `${copy.disconnectConfirm} ${copy.disconnectDiscardDraft}` : copy.disconnectConfirm;
+      if (!(await confirm(message, copy.disconnectRepository))) return;
+    } else if (!repo && canDisconnectPrimary) {
+      notice(copy.disconnectRequired, true);
+      return;
+    }
     setSyncBusy(true);
     notice(t.saving);
     try {
-      const value = await invoke<SyncView>("sync_save_settings", {
+      const value = await invoke<SyncView>("sync_save_settings", disconnectPrimary ? {
+        provider: sync.provider ?? "github",
+        gitBranch: sync.git_branch ?? "main",
+        repo: "",
+        githubToken: null,
+        encryptionSecret: null,
+      } : {
         provider: syncProvider,
         gitBranch: syncBranch.trim() || "main",
-        repo: syncRepo.trim(),
+        repo,
         githubToken: syncProvider === "github" ? syncToken.trim() || null : null,
         encryptionSecret: syncPassword || null,
       });
       applySync(value);
-      notice(t.syncSaved);
+      notice(disconnectPrimary ? copy.disconnected : t.syncSaved);
     } catch (error) {
       notice(errorText(error), true);
     } finally {
@@ -485,7 +530,12 @@ export default function App() {
     }
   }
   async function runSync(appId?: string) {
-    if (!sync || uiBusy || syncSettingsDirty || sync.running || !sync.items.some((item) => item.kind === "application" && item.enabled)) return;
+    if (!sync || uiBusy || syncSettingsDirty || backupTargetsDirty || sync.running) return;
+    const hasApplication = sync.items.some((item) => item.kind === "application" && item.enabled &&
+      (appId === undefined || item.application?.app_id === appId));
+    const canBackUp = canRunDirectoryBackup(sync);
+    const canRun = (appId === undefined && canBackUp) || (hasApplication && (canBackUp || repositoryConfigured(sync)));
+    if (!canRun) return;
     setSyncBusy(true);
     notice(t.syncing);
     try {
@@ -521,7 +571,7 @@ export default function App() {
       const result = await invoke<SyncArchiveResult | null>(`sync_${mode}_archive`, { password });
       if (!result) return;
       if (mode === "import" && result.ai_config_updated) {
-        const updated = safeEditorView(await invoke<ConfigView>("config_read"));
+        const updated = safeEditorView(await readConfig());
         setConfig(updated);
         setDraft(updated);
         setKey("");
@@ -619,6 +669,9 @@ export default function App() {
     if (!(workspacePage(page) && workspacePage(next))) {
       if (dirty && !(await confirm(t.dirtyPrompt))) return;
       restore();
+    } else if (page === "settings" && backupTargetsDirty) {
+      if (!(await confirm(t.dirtyPrompt))) return;
+      discardBackupTargets();
     }
     setPage(next);
     notice("");
@@ -667,6 +720,24 @@ export default function App() {
       notice(`${errorText(error)} ${t.loadFailure}`, true);
     } finally {
       setBusy(false);
+    }
+  }
+  async function refreshCompatibilityConfig() {
+    const version = ++compatibilityReadVersion.current;
+    setProbe(null);
+    try {
+      const value = safeEditorView(await readConfig("openai"));
+      if (version !== compatibilityReadVersion.current) return;
+      setConfig(value);
+      setDraft(value);
+      setKey("");
+      setConfigStale(false);
+      notice((value.configured ?? value.exists) ? "" : t.empty);
+    } catch (error) {
+      if (version !== compatibilityReadVersion.current) return;
+      setConfig(null);
+      setDraft(empty);
+      notice(`${errorText(error)} ${t.loadFailure}`, true);
     }
   }
   async function loadSettings(clearStatus = false) {
@@ -788,11 +859,14 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     try {
       void listen<string>("config-changed", () => {
+        if (stopped) return;
+        const change = ++compatibilityReadVersion.current;
+        setModelConfigVersion((version) => version + 1);
         void (async () => {
-          if (stopped) return;
           try {
             const kind = endpointRef.current;
             const actual = safeEditorView(await readConfig(kind));
+            if (stopped || change !== compatibilityReadVersion.current || kind !== endpointRef.current) return;
             if (actual.revision === configRef.current?.revision) return;
             const copy = messages[languageRef.current];
             if (configDirtyRef.current) {
@@ -831,14 +905,14 @@ export default function App() {
   }, [supported]);
   async function save(event: React.FormEvent) {
     event.preventDefault();
-    if (!config || uiBusy || configStale) return;
+    if (!config || configEditorBusy || configStale) return;
     // The API key is the one field where a stray byte silently breaks the credential,
     // so normalize it exactly like the other two fields before validating or sending it.
     const secret = key.trim();
     if (
       isBlank(draft.base_url) ||
       isBlank(draft.model) ||
-      (endpoint === "openai" && !config.key_present && isBlank(secret))
+      (legacyKeyRequired && isBlank(secret))
     ) {
       notice(t.required, true);
       return;
@@ -945,7 +1019,7 @@ export default function App() {
     }
   }
   async function check() {
-    if (uiBusy || configStale || endpoint !== "openai" || !config?.key_present) return;
+    if (configEditorBusy || configStale || endpoint !== "openai" || !config?.key_present) return;
     setBusy(true);
     notice(t.checking);
     try {
@@ -958,7 +1032,7 @@ export default function App() {
     }
   }
   async function testConnection() {
-    if (uiBusy || configDirty || configStale || (endpoint === "openai" && !config?.key_present)) return;
+    if (configEditorBusy || configDirty || configStale || legacyKeyRequired) return;
     setBusy(true);
     setProbe(null);
     notice(t.testing);
@@ -1136,7 +1210,7 @@ export default function App() {
     }
   }
   async function reload() {
-    if (uiBusy || confirmationPending.current) return;
+    if (configEditorBusy || confirmationPending.current) return;
     if (configDirty && !(await confirm(t.dirtyPrompt))) return;
     void loadConfig();
   }
@@ -1193,7 +1267,12 @@ export default function App() {
       encrypted: t.fieldEncrypted,
       api_key: t.fieldKey,
       configured: t.fieldConfigured,
+      default_chat_model: t.chatModelDefault,
+      pricing: t.chatModelPricing,
+      size: t.chatModelSize,
     };
+    const chatField = /^chat_models\.([a-zA-Z0-9_-]+)\.([a-z_]+)$/.exec(field);
+    if (chatField) return `${t.chatModels} · ${scrubValue(chatField[1])} · ${labels[chatField[2]] ?? chatField[2]}`;
     const separator = field.indexOf(".");
     if (separator < 0) return labels[field] ?? field;
     const kind = field.slice(0, separator);
@@ -1211,7 +1290,9 @@ export default function App() {
   }
   async function changeEndpoint(next: EndpointKind) {
     if (next === endpoint || uiBusy) return;
-    if (configDirty && !(await confirm(t.dirtyPrompt))) return;
+    if ((configDirty || modelDraftDirty) && !(await confirm(t.dirtyPrompt))) return;
+    setModelDraftDirty(false);
+    endpointRef.current = next;
     setEndpoint(next);
     setConfig(null);
     setDraft(empty);
@@ -1265,18 +1346,22 @@ export default function App() {
     setStatus(messages[language].windowError);
     setFailed(true);
   }, [language]);
-  const syncPanel = (tab: SyncTab) => <SyncPanels tab={tab} language={language} sync={sync} busy={uiBusy}
+  const syncPanel = (tab: SyncTab) => <SyncPanels key={tab === "target" ? backupTargetsVersion : undefined}
+    tab={tab} language={language} sync={sync} busy={uiBusy} platform={settings?.platform}
     provider={syncProvider} gitBranch={syncBranch}
     onProvider={(value) => editTarget(setSyncProvider, value)} onGitBranch={(value) => editTarget(setSyncBranch, value)}
     repositoryProbe={repositoryProbe} repositoryTesting={repositoryTesting} onTestRepository={() => void testRepository()}
     repositoryCreating={repositoryCreating} onCreateRepository={() => void createRepository()}
     repo={syncRepo} token={syncToken} encryptionSecret={syncPassword}
-    targetDirty={syncSettingsDirty}
+    targetDirty={syncSettingsDirty} backupTargetsDirty={backupTargetsDirty}
+    onBackupTargetsSaved={(value) => applySync(value, false, false)}
+    onBackupTargetsDirtyChange={setBackupTargetsDirty} onBackupTargetsSavingChange={setSyncBusy}
     onRepo={(value) => editTarget(setSyncRepo, value)} onToken={(value) => editTarget(setSyncToken, value)}
     onPassword={(value) => editTarget(setSyncPassword, value)}
     archivePassword={archivePassword} onArchivePassword={setArchivePassword} archiveBusy={archiveBusy}
     onExportArchive={() => void transferArchive("export")} onImportArchive={() => void transferArchive("import")}
-    onSaveTarget={() => void saveSyncSettings()} onRefresh={() => void refreshSync()}
+    onSaveTarget={() => void saveSyncSettings("save")} onRefresh={() => void refreshSync()}
+    onDisconnectPrimary={canDisconnectPrimary ? () => void saveSyncSettings("disconnect") : undefined}
     onRun={(appId) => void runSync(appId)}
     onAutoSync={(item, enabled) => void toggleApplicationAutoSync(item, enabled)}
     onToggle={(item, enabled) => void toggleSyncItem(item, enabled)} onRemove={(item) => void removeSyncItem(item)} warningText={syncWarningText}
@@ -1331,13 +1416,13 @@ export default function App() {
                 ? t.historyTitle
                 : page === "settings" ? t.settingsTitle : t[page]}
           </h1>
-          <p>
+          {!(page === "sync" && !sync?.repo && hasBackupTargets) && <p>
             {page === "config"
               ? t.configIntro
               : page === "history"
                 ? t.historyIntro
                 : page === "sync" ? t.syncIntro : page === "applications" ? t.applicationsIntro : page === "sync_history" ? t.syncRecordsIntro : t.settingsIntro}
-          </p>
+          </p>}
         </header>
         <div
           className={`status ${failed ? "error" : ""}`}
@@ -1361,7 +1446,7 @@ export default function App() {
                         ? draft.encrypted
                           ? t.protected
                           : t.plaintext
-                        : endpoint === "openai"
+                        : legacyKeyRequired
                           ? t.noKey
                           : t.endpointNoKey}
                   </span>
@@ -1395,11 +1480,17 @@ export default function App() {
                 </div>
                 <small>{t.endpointKindHelp}</small>
               </div>
+              <ModelControls key={`${endpoint}:${modelEditorVersion}`} language={language}
+                endpoint={endpoint} endpointLabel={endpointLabel} configured={config?.configured ?? config?.exists ?? false}
+                disabled={uiBusy || configDirty || configStale} draftDirty={modelDraftDirty || configDirty || configStale}
+                version={`${modelConfigVersion}:${config?.revision ?? ""}`} scrubValue={scrubValue}
+                errorText={errorText} confirm={confirm} onDirtyChange={setModelDraftDirty}
+                onBusyChange={setModelBusy} onSaved={refreshCompatibilityConfig} />
               {/* The app owns URL validation (`save()` reports t.urlInvalid through the
                   live region). Native `type=url` constraint validation would otherwise
                   swallow the submit event and show an untranslated browser bubble. */}
               <form onSubmit={save} noValidate>
-                <fieldset disabled={uiBusy || !config}>
+                <fieldset disabled={configEditorBusy || !config}>
                   <label htmlFor="base-url">{t.baseUrl}</label>
                   <input
                     id="base-url"
@@ -1426,11 +1517,9 @@ export default function App() {
                     spellCheck={false}
                   />
                   <small id="key-help">
-                    {endpoint === "openai"
-                      ? config?.key_present
-                        ? t.keySaved
-                        : t.keyNew
-                      : t.endpointKeyHelp}
+                    {endpoint === "openai" && config?.key_present
+                      ? t.keySaved
+                      : legacyKeyRequired ? t.keyNew : t.endpointKeyHelp}
                   </small>
                   <label htmlFor="model">{t.model}</label>
                   <input
@@ -1460,16 +1549,16 @@ export default function App() {
                     ref={saveRef}
                     className="primary"
                     type="submit"
-                    disabled={uiBusy || !config || configStale}
+                    disabled={configEditorBusy || !config || configStale}
                   >
                     {configSaving ? t.saving : t.save}
                   </button>
-                  <button type="button" onClick={reload} disabled={uiBusy}>
+                  <button type="button" onClick={reload} disabled={configEditorBusy}>
                     {t.reload}
                   </button>
                   <button
                     type="button"
-                    disabled={(!configDirty && !configStale) || uiBusy}
+                    disabled={(!configDirty && !configStale) || configEditorBusy}
                     onClick={async () => {
                       if (await confirm(t.dirtyPrompt)) {
                         setDraft(config!);
@@ -1488,7 +1577,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => void check()}
-                      disabled={uiBusy || !config?.key_present || configStale}
+                      disabled={configEditorBusy || !config?.key_present || configStale}
                     >
                       {t.check}
                     </button>
@@ -1497,10 +1586,10 @@ export default function App() {
                     type="button"
                     onClick={() => void testConnection()}
                     disabled={
-                      uiBusy ||
+                      configEditorBusy ||
                       configDirty ||
                       configStale ||
-                      (endpoint === "openai" && !config?.key_present)
+                      legacyKeyRequired
                     }
                     title={t.testSavedOnly}
                   >
@@ -1659,27 +1748,36 @@ export default function App() {
                       <option value="zh">{t.chinese}</option>
                       <option value="en">{t.english}</option>
                     </select>
-                    {toggle(
-                      t.silent,
-                      t.silentHelp,
-                      settings.silent_start,
-                      (value) => {
-                        setSettings({ ...settings, silent_start: value });
-                        // A new edit makes any previous "saved" confirmation stale.
-                        if (!settingsUncertain) notice("");
-                      },
-                      !settings.tray_available,
-                    )}
-                    {toggle(
-                      t.tray,
-                      t.trayHelp,
-                      settings.close_to_tray,
-                      (value) => {
-                        setSettings({ ...settings, close_to_tray: value });
-                        if (!settingsUncertain) notice("");
-                      },
-                      !settings.tray_available,
-                    )}
+                    {([
+                      ["silent_start", t.silent, t.silentHelp],
+                      ["close_to_tray", t.tray, t.trayHelp],
+                    ] as const).map(([preference, label, help]) => (
+                      <label className="toggle-row" key={preference}>
+                        <span>
+                          <strong id={`${preference}-label`}>{label}</strong>
+                          <small id={`${preference}-help`}>
+                            {settings.tray_available
+                              ? help
+                              : t.trayPreferenceUnavailable(settings[preference])}
+                          </small>
+                        </span>
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          aria-labelledby={`${preference}-label`}
+                          aria-describedby={`${preference}-help`}
+                          checked={settings.tray_available && settings[preference]}
+                          disabled={uiBusy || !settings.tray_available}
+                          onChange={(event) => {
+                            setSettings({
+                              ...settings,
+                              [preference]: event.currentTarget.checked,
+                            });
+                            if (!settingsUncertain) notice("");
+                          }}
+                        />
+                      </label>
+                    ))}
                   </SettingsSection>
                   <SettingsSection
                     title={t.settingsSystemGroup}
@@ -1739,8 +1837,9 @@ export default function App() {
                     <button
                       disabled={uiBusy}
                       onClick={async () => {
-                        if ((!settingsDirty && !syncSettingsDirty) || (await confirm(t.dirtyPrompt)))
-                          await loadSettings(true);
+                        if ((settingsDirty || syncSettingsDirty || backupTargetsDirty) && !(await confirm(t.dirtyPrompt))) return;
+                        discardBackupTargets();
+                        await loadSettings(true);
                       }}
                     >
                       {t.reload}
@@ -1828,7 +1927,7 @@ export default function App() {
               className="primary"
               onClick={() => resolveConfirmation(true)}
             >
-              {t.continue}
+              {confirmation.actionLabel ?? t.continue}
             </button>
           </div>
         </dialog>

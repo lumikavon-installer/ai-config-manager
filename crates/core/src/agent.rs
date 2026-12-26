@@ -7,8 +7,8 @@
 
 use super::*;
 use crate::sync::{
-    default_git_branch, ApplicationRegistration, RepositoryTestRequest, SyncPolicy, SyncProvider,
-    SyncStore, SyncTrigger,
+    default_git_branch, ApplicationRegistration, BackupTarget, RepositoryTestRequest, SyncPolicy,
+    SyncProvider, SyncStore, SyncTrigger,
 };
 use std::{
     collections::HashMap,
@@ -19,8 +19,10 @@ use std::{
 
 pub const AGENT_VERSION: u32 = 1;
 const MAX_MESSAGE: u64 = 2 * 1024 * 1024;
+const MAX_MODEL_TEST_REPLY: u64 = 4 * 1024 * 1024;
 const TOKEN_CHARS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const MODEL_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[cfg(unix)]
@@ -84,6 +86,55 @@ impl Drop for AgentSaveRequest {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AgentChatModelSave {
+    pub id: String,
+    pub base_url: String,
+    pub model: String,
+    pub pricing: ChatModelPricing,
+    pub size: ChatModelSize,
+    pub api_key: Option<String>,
+    #[serde(alias = "expected_revision")]
+    pub revision: String,
+    #[serde(default = "default_true")]
+    pub encrypt: bool,
+}
+
+impl AgentChatModelSave {
+    pub fn into_save(mut self) -> SaveChatModelRequest {
+        SaveChatModelRequest {
+            id: std::mem::take(&mut self.id),
+            base_url: std::mem::take(&mut self.base_url),
+            model: std::mem::take(&mut self.model),
+            pricing: self.pricing,
+            size: self.size,
+            api_key: self.api_key.take(),
+            revision: std::mem::take(&mut self.revision),
+            encrypt: self.encrypt,
+        }
+    }
+}
+
+impl Drop for AgentChatModelSave {
+    fn drop(&mut self) {
+        self.api_key.zeroize();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentBackupTargets {
+    pub targets: Vec<BackupTarget>,
+    pub encryption_secret: Option<String>,
+}
+
+impl Drop for AgentBackupTargets {
+    fn drop(&mut self) {
+        self.encryption_secret.zeroize();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentSyncSettings {
     #[serde(default)]
     pub provider: SyncProvider,
@@ -129,9 +180,34 @@ pub enum AgentOp {
         kind: EndpointKind,
         request: AgentSaveRequest,
     },
+    ChatModels,
+    SaveChatModel {
+        request: AgentChatModelSave,
+    },
+    RemoveChatModel {
+        id: String,
+        revision: String,
+    },
+    SetDefaultChatModel {
+        id: String,
+        revision: String,
+    },
+    TestModel {
+        endpoint: EndpointKind,
+        chat_id: Option<String>,
+        #[serde(default)]
+        voice_consent: bool,
+    },
+    TestAllModels {
+        #[serde(default)]
+        voice_consent: bool,
+    },
     SyncRead,
     SyncSaveSettings {
         request: AgentSyncSettings,
+    },
+    SyncSaveBackupTargets {
+        request: AgentBackupTargets,
     },
     SyncAddItem {
         label: Option<String>,
@@ -156,6 +232,11 @@ pub enum AgentOp {
     },
     SyncRegisterApplication {
         request: ApplicationRegistration,
+    },
+    SyncApplicationChanged {
+        app_id: String,
+        config_id: String,
+        updated_at: String,
     },
     SyncSavePolicy {
         policy: SyncPolicy,
@@ -193,12 +274,34 @@ pub fn dispatch(store: &Store, sync: &SyncStore, op: AgentOp) -> Result<serde_js
         AgentOp::SaveEndpoint { kind, request } => {
             encode(store.save_endpoint(kind, request.into_save(), "skill")?)
         }
+        AgentOp::ChatModels => encode(store.chat_models()?),
+        AgentOp::SaveChatModel { request } => {
+            encode(store.save_chat_model(request.into_save(), "skill")?)
+        }
+        AgentOp::RemoveChatModel { id, revision } => {
+            encode(store.remove_chat_model(&id, &revision, "skill")?)
+        }
+        AgentOp::SetDefaultChatModel { id, revision } => {
+            encode(store.set_default_chat_model(&id, &revision, "skill")?)
+        }
+        AgentOp::TestModel {
+            endpoint,
+            chat_id,
+            voice_consent,
+        } => encode(store.test_model_with_consent(endpoint, chat_id.as_deref(), voice_consent)?),
+        AgentOp::TestAllModels { voice_consent } => {
+            encode(store.test_all_models_with_consent(voice_consent)?)
+        }
         AgentOp::SyncRead => encode(sync.view()),
         AgentOp::SyncSaveSettings { mut request } => encode(sync.save_repository_settings(
             request.provider,
             &request.repo,
             &request.git_branch,
             request.github_token.take(),
+            request.encryption_secret.take(),
+        )?),
+        AgentOp::SyncSaveBackupTargets { mut request } => encode(sync.save_backup_targets(
+            std::mem::take(&mut request.targets),
             request.encryption_secret.take(),
         )?),
         AgentOp::SyncAddItem {
@@ -216,11 +319,21 @@ pub fn dispatch(store: &Store, sync: &SyncStore, op: AgentOp) -> Result<serde_js
             encode(sync.set_application_auto_sync(&app_id, enabled)?)
         }
         AgentOp::SyncRegisterApplication { request } => encode(sync.register_application(request)?),
+        AgentOp::SyncApplicationChanged {
+            app_id,
+            config_id,
+            updated_at,
+        } => encode(sync.application_changed(&app_id, &config_id, &updated_at)?),
         AgentOp::SyncSavePolicy { policy } => encode(sync.save_policy(policy)?),
         AgentOp::SyncHistory => encode(sync.history()?),
         AgentOp::SyncCleanup => encode(sync.cleanup()?),
         AgentOp::SyncTestRepository { request } => encode(sync.test_repository(request)?),
     }
+}
+
+/// Decode audio from a single model test reply for local export.
+pub fn decode_model_test_audio(encoded: &str) -> Result<Vec<u8>> {
+    STANDARD.decode(encoded).map_err(|_| err("AGENT_PROTOCOL"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,6 +463,11 @@ impl RestResponse {
 
 pub fn paths() -> Result<AgentPaths> {
     let home = dirs::home_dir().ok_or_else(|| err("IO"))?;
+    Ok(paths_for_home(&home))
+}
+
+/// Resolve both agent endpoints without reading or creating the profile.
+pub fn paths_for_home(home: &Path) -> AgentPaths {
     let dir = home.join(".config").join("ai-config-manager");
     let preferred = dir.join("agent.sock");
     // AF_UNIX paths are short (108 bytes on Windows and typically 108 on
@@ -363,13 +481,22 @@ pub fn paths() -> Result<AgentPaths> {
         // directory itself. Both the app and CLI derive the same path.
         let temp = std::env::temp_dir();
         let temp = temp.canonicalize().unwrap_or(temp);
-        temp.join(format!("ai-config-manager-{}", &digest[..16]))
-            .join("agent.sock")
+        let fallback = temp
+            .join(format!("ai-config-manager-{}", &digest[..16]))
+            .join("agent.sock");
+        // Keep every usable legacy endpoint. Darwin has 104 bytes including NUL.
+        let capacity = if cfg!(target_os = "macos") { 104 } else { 108 };
+        if fallback.to_string_lossy().len() < capacity {
+            fallback
+        } else {
+            temp.join(format!("acm-{}", &digest[..16]))
+                .join("agent.sock")
+        }
     };
-    Ok(AgentPaths {
+    AgentPaths {
         socket,
         token: dir.join("agent.token"),
-    })
+    }
 }
 
 pub fn new_token() -> String {
@@ -383,12 +510,7 @@ pub fn write_token(path: &Path, token: &str) -> Result<()> {
         return Err(err("AGENT_TOKEN"));
     }
     prepare_parent(path)?;
-    safe_file(path)?;
-    let mut file = platform::open_private(path, false)?;
-    file.set_len(0).map_err(|_| err("IO"))?;
-    file.write_all(token.as_bytes()).map_err(|_| err("IO"))?;
-    file.sync_all().map_err(|_| err("IO"))?;
-    Ok(())
+    write_atomic(path, token.as_bytes())
 }
 
 pub fn read_token(path: &Path) -> Result<String> {
@@ -705,32 +827,44 @@ pub fn try_request(op: AgentOp) -> AgentCall {
         Ok(paths) => paths,
         Err(_) => return AgentCall::Unavailable,
     };
-    let token = match read_token(&paths.token) {
-        Ok(token) => token,
-        Err(error) if error.code == "AGENT_TOKEN" && paths.socket.exists() => {
-            return AgentCall::Failure(error)
+    let token = read_token(&paths.token).map(Zeroizing::new);
+    if token.is_err() && matches!(paths.socket.try_exists(), Ok(false)) {
+        return AgentCall::Unavailable;
+    }
+    let stream = match Stream::connect(&paths.socket) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return AgentCall::Unavailable;
         }
-        Err(_) => return AgentCall::Unavailable,
+        Err(_) => return AgentCall::Failure(err("AGENT_PROTOCOL")),
     };
-    match request_at(&paths.socket, &token, op) {
+    let token = match token {
+        Ok(token) => token,
+        Err(_) => return AgentCall::Failure(err("AGENT_TOKEN")),
+    };
+    match request_connected(stream, &token, op) {
         Ok(reply) => AgentCall::Reply(reply),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => AgentCall::Unavailable,
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-            AgentCall::Unavailable
-        }
         Err(_) => AgentCall::Failure(err("AGENT_PROTOCOL")),
     }
 }
 
 pub fn request_at(socket: &Path, token: &str, op: AgentOp) -> std::io::Result<AgentReply> {
-    let mut stream = Stream::connect(socket)?;
-    let timeout = if matches!(
-        &op,
-        AgentOp::SyncRun | AgentOp::SyncRunApplication { .. } | AgentOp::SyncTestRepository { .. }
-    ) {
-        SYNC_TIMEOUT
-    } else {
-        CONNECT_TIMEOUT
+    request_connected(Stream::connect(socket)?, token, op)
+}
+
+fn request_connected(mut stream: Stream, token: &str, op: AgentOp) -> std::io::Result<AgentReply> {
+    let (timeout, reply_limit) = match &op {
+        AgentOp::SyncRun
+        | AgentOp::SyncRunApplication { .. }
+        | AgentOp::SyncTestRepository { .. }
+        | AgentOp::TestAllModels { .. } => (SYNC_TIMEOUT, MAX_MESSAGE),
+        AgentOp::TestModel { .. } => (MODEL_TEST_TIMEOUT, MAX_MODEL_TEST_REPLY),
+        _ => (CONNECT_TIMEOUT, MAX_MESSAGE),
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
@@ -750,9 +884,9 @@ pub fn request_at(socket: &Path, token: &str, op: AgentOp) -> std::io::Result<Ag
     let mut response = Zeroizing::new(String::new());
     reader
         .by_ref()
-        .take(MAX_MESSAGE + 1)
+        .take(reply_limit + 1)
         .read_line(&mut response)?;
-    if response.len() as u64 > MAX_MESSAGE {
+    if response.len() as u64 > reply_limit {
         return Err(std::io::Error::other("agent response exceeds limit"));
     }
     let reply = serde_json::from_str(&response)
@@ -772,6 +906,57 @@ mod tests {
         assert!(token_matches(b"abcd", b"abcd"));
         assert!(!token_matches(b"abcd", b"abce"));
         assert!(!token_matches(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn failed_token_publication_preserves_the_previous_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap().join("agent.token");
+        let previous = "a".repeat(TOKEN_CHARS);
+        let replacement = "b".repeat(TOKEN_CHARS);
+        write_token(&path, &previous).unwrap();
+
+        FAIL_WRITE.with(|fault| *fault.borrow_mut() = Some((path.clone(), false)));
+        assert_eq!(write_token(&path, &replacement).unwrap_err().code, "IO");
+        assert!(read_token(&path).unwrap() == previous);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+
+        write_token(&path, &replacement).unwrap();
+        assert!(read_token(&path).unwrap() == replacement);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_publication_is_private_and_rejects_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().canonicalize().unwrap().join("agent");
+        let path = parent.join("agent.token");
+        let previous = "a".repeat(TOKEN_CHARS);
+        let replacement = "b".repeat(TOKEN_CHARS);
+        write_token(&path, &previous).unwrap();
+        assert_eq!(
+            fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let symlink_path = parent.join("symlink");
+        symlink(&path, &symlink_path).unwrap();
+        assert_eq!(
+            write_token(&symlink_path, &replacement).unwrap_err().code,
+            "UNSAFE_PATH"
+        );
+        fs::hard_link(&path, parent.join("hard-link")).unwrap();
+        assert_eq!(
+            write_token(&path, &replacement).unwrap_err().code,
+            "UNSAFE_PATH"
+        );
+        assert!(fs::read_to_string(path).unwrap() == previous);
     }
 
     #[test]

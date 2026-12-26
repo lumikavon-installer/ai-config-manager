@@ -30,6 +30,35 @@ export type ProbeResult = {
   latency_ms: number;
   code: string;
 };
+export type ChatModelPricing = "free" | "paid";
+export type ChatModelSize = "large" | "small";
+export type ChatModelView = {
+  id: string;
+  base_url: string;
+  model: string;
+  pricing: ChatModelPricing;
+  size: ChatModelSize;
+  has_api_key: boolean;
+  encrypted: boolean;
+  is_default: boolean;
+};
+export type ChatModelsView = { revision: string; models: ChatModelView[] };
+export type ChatModelSaveRequest = Pick<ChatModelView, "id" | "base_url" | "model" | "pricing" | "size"> & {
+  api_key: string | null;
+  revision: string;
+  encrypt: boolean;
+};
+export type ModelTestResult = {
+  endpoint: EndpointKind;
+  chat_id: string | null;
+  model: string;
+  ok: boolean;
+  code: string;
+  status: number | null;
+  latency_ms: number;
+  audio_base64: string | null;
+  audio_mime: string | null;
+};
 export type SyncItem = {
   id: string;
   label: string;
@@ -95,6 +124,12 @@ export type SyncView = {
   records?: SyncRecord[];
   next_sync_at?: string | null;
   deferred?: DeferredItem[];
+  backup_targets?: Array<{
+    kind: "local" | "ssh";
+    location: string;
+    last_synced_at: string | null;
+    error_code: string | null;
+  }>;
 };
 export type SyncProvider = "github" | "git";
 export type DeferredItem = {

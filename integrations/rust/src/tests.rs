@@ -101,36 +101,54 @@ fn eventually(mut check: impl FnMut() -> bool) {
 fn stop(handle: SyncHandle) {
     let shared = Arc::downgrade(&handle.0.shared);
     let socket = handle.0.shared.socket.clone();
+    let lease =
+        File::open(instance_directory(&handle.0.shared.options).join("instance.lock")).unwrap();
     drop(handle);
-    eventually(|| shared.strong_count() == 0 && !socket.exists());
+    // Arc reaches zero before the final destructor closes the instance lock.
+    eventually(|| {
+        shared.strong_count() == 0
+            && !socket.exists()
+            && fs2::FileExt::try_lock_exclusive(&lease).is_ok()
+    });
 }
 
 fn raw(socket: &Path, request: &[u8]) -> (u16, Value) {
     let mut stream = transport::connect(socket).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     stream.write_all(request).unwrap();
-    let mut response = Vec::new();
-    match stream.read_to_end(&mut response) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-        Err(error) => panic!("test socket read failed: {error}"),
+    let mut reader = BufReader::new(stream);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        match reader.read_line(&mut headers) {
+            // Windows can reset a rejected request whose oversized input remains unread.
+            Ok(0) => return (0, Value::Null),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                return (0, Value::Null);
+            }
+            Err(error) => panic!("test socket header read failed: {error}"),
+        }
     }
-    // Windows can reset a rejected request whose oversized input remains unread.
-    if response.is_empty() {
-        return (0, Value::Null);
-    }
-    let Some(end) = response.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
-        return (0, Value::Null);
-    };
-    let headers = std::str::from_utf8(&response[..end]).unwrap();
     assert!(headers.contains("Cache-Control: no-store"));
     let status = headers.split(' ').nth(1).unwrap().parse().unwrap();
-    let Ok(body) = serde_json::from_slice(&response[end + 4..]) else {
-        return (0, Value::Null);
-    };
-    (status, body)
+    // Read the advertised body, as the manager does. The server's socket
+    // shutdown does not define the end of an HTTP response.
+    let size = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut body = vec![0; size];
+    if let Err(error) = reader.read_exact(&mut body) {
+        if error.kind() == std::io::ErrorKind::ConnectionReset {
+            return (0, Value::Null);
+        }
+        panic!("test socket body read failed: {error}");
+    }
+    (status, serde_json::from_slice(&body).unwrap())
 }
 
 fn http(socket: &Path, method: &str, body: Option<Value>) -> (u16, Value) {
@@ -321,6 +339,10 @@ struct MockManager {
 
 impl MockManager {
     fn start(root: &Path) -> Self {
+        Self::with_busy_registrations(root, 0)
+    }
+
+    fn with_busy_registrations(root: &Path, mut busy: usize) -> Self {
         let paths = paths(root);
         fs::write(&paths.token, TOKEN).unwrap();
         let listener = Listener::bind(&paths.socket).unwrap();
@@ -376,6 +398,12 @@ impl MockManager {
                     recorded.lock().unwrap().push(op.clone());
                     match op["op"].as_str().unwrap() {
                         "sync_read" => {}
+                        "sync_register_application" if busy > 0 => {
+                            busy -= 1;
+                            writeln!(stream, r#"{{"ok":false,"error":{{"code":"SYNC_BUSY"}}}}"#)
+                                .unwrap();
+                            continue;
+                        }
                         "sync_register_application" => {
                             registered.fetch_add(1, Ordering::Relaxed);
                             let registration = &op["request"];
@@ -449,6 +477,141 @@ impl Drop for MockManager {
 }
 
 #[test]
+fn startup_rechecks_registration_after_contention_without_waiting_for_the_next_poll() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = MockManager::with_busy_registrations(root.path(), 1);
+    let handle = start_at(
+        options(root.path()),
+        Adapter::new(),
+        Some(paths(root.path())),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    eventually(|| handle.cached_status().unwrap()["registered"] == true);
+    assert_eq!(manager.registrations.load(Ordering::Relaxed), 1);
+    assert_eq!(handle.cached_status().unwrap()["enabled"], false);
+    let operations = manager.operations.lock().unwrap();
+    assert_eq!(operations.len(), 4);
+    assert_eq!(operations[2]["op"], "sync_read");
+    drop(operations);
+    stop(handle);
+}
+
+#[test]
+fn busy_manager_is_reachable_but_its_old_socket_is_not_registered() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = MockManager::with_busy_registrations(root.path(), usize::MAX);
+    let handle = start_at(
+        options(root.path()),
+        Adapter::new(),
+        Some(paths(root.path())),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    eventually(|| handle.cached_status().unwrap()["error_code"] == "SYNC_BUSY");
+    let status = handle.cached_status().unwrap();
+    assert_eq!(status["connected"], true);
+    assert_eq!(status["registered"], false);
+    assert_eq!(manager.operations.lock().unwrap().len(), 8);
+    stop(handle);
+}
+
+#[test]
+fn incomplete_callback_does_not_block_a_second_request() {
+    let root = tempfile::tempdir().unwrap();
+    let handle = start_test(root.path(), Adapter::new());
+    let socket = &handle.0.shared.socket;
+    let mut stalled = transport::connect(socket).unwrap();
+    stalled.write_all(b"GET /config HTTP/1.1\r\n").unwrap();
+    let mut second = transport::connect(socket).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    second.write_all(b"GET /config HTTP/1.1\r\n\r\n").unwrap();
+    let mut status = [0; 12];
+    second.read_exact(&mut status).unwrap();
+    assert_eq!(&status, b"HTTP/1.1 200");
+    stop(handle);
+}
+
+#[test]
+fn simultaneous_puts_with_one_digest_commit_once() {
+    let root = tempfile::tempdir().unwrap();
+    let adapter = Adapter::new();
+    let handle = start_test(root.path(), adapter.clone());
+    let expected = digest(&adapter.read().unwrap()).unwrap();
+    let mut results = thread::scope(|scope| {
+        let first =
+            scope.spawn(|| put(&handle, &json!({"theme":"dark"}), &expected, REMOTE_TIME).0);
+        let second = put(&handle, &json!({"theme":"light"}), &expected, REMOTE_TIME).0;
+        [first.join().unwrap(), second]
+    });
+    results.sort_unstable();
+    assert_eq!(results, [200, 409]);
+    assert_eq!(adapter.applies.load(Ordering::Relaxed), 1);
+    assert_eq!(get(&handle)["updated_at"], REMOTE_TIME);
+    stop(handle);
+}
+
+#[test]
+fn reconnect_reads_fresh_token_and_never_replays_an_unanswered_write() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = paths(root.path());
+    let listener = Listener::bind(&paths.socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for (op, rejected, rotate, expected) in [
+        ("sync_read", false, true, 2),
+        ("sync_set_item_enabled", false, true, 1),
+        ("sync_run_application", false, true, 1),
+        ("sync_register_application", true, true, 2),
+        ("sync_register_application", true, false, 1),
+    ] {
+        fs::write(&paths.token, TOKEN).unwrap();
+        let manager = paths.clone();
+        let client = thread::spawn(move || {
+            transport::manager_request(&manager, &json!({"op": op}), &Arc::default())
+        });
+        let replacement = "f".repeat(64);
+        let mut received = 0;
+        eventually(|| {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream).read_line(&mut line).unwrap();
+                received += 1;
+                if received == 1 {
+                    if rotate {
+                        fs::write(&paths.token, &replacement).unwrap();
+                    }
+                    if rejected {
+                        stream
+                            .write_all(b"{\"ok\":false,\"error\":{\"code\":\"UNAUTHORIZED\"}}\n")
+                            .unwrap();
+                    }
+                } else {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert!(request["token"] == replacement);
+                    stream.write_all(b"{\"ok\":true,\"data\":true}\n").unwrap();
+                }
+            }
+            client.is_finished()
+        });
+        assert_eq!(received, expected);
+        let result = client.join().unwrap();
+        if expected == 2 {
+            assert_eq!(result.unwrap().0, true);
+        } else if rejected {
+            assert_eq!(result.err().unwrap(), "UNAUTHORIZED");
+        } else {
+            assert_eq!(result.err().unwrap(), "AGENT_UNAVAILABLE");
+        }
+    }
+}
+
+#[test]
 fn offline_start_retries_registration_preserves_choices_and_manual_callback_cannot_deadlock() {
     let root = tempfile::tempdir().unwrap();
     let adapter = Adapter::new();
@@ -463,6 +626,7 @@ fn offline_start_retries_registration_preserves_choices_and_manual_callback_cann
         json!({
             "connected": true, "registered": true, "enabled": false, "auto_sync": false,
             "manager_auto_sync": false, "last_synced_at": REMOTE_TIME,
+            "repository_configured": true,
             "error_code": null, "running": false, "application_running": false, "pending": false,
         })
     );
@@ -531,6 +695,11 @@ fn pending_requires_a_readable_version_and_a_sync_confirmation() {
         }}],
         "policy": {}, "application_results": {},
     });
+    view["repo"] = json!("");
+    view["backup_targets"] = json!([{"kind":"directory", "location":"local-only"}]);
+    let status = shared.accept_view(&view).unwrap();
+    assert_eq!(status["repository_configured"], true);
+    assert!(!status.to_string().contains("local-only"));
     assert_eq!(shared.accept_view(&view).unwrap()["pending"], true);
     view["application_results"][id] = json!({"error_code": "SYNC_FAILED"});
     assert_eq!(shared.accept_view(&view).unwrap()["pending"], true);

@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import BackupTargets, { backupTargetsOf, canRunDirectoryBackup } from "./BackupTargets";
 import SettingsSection from "./SettingsSection";
+import { backupTargetsCopy, backupTargetStatusText } from "./backupTargetsCopy";
 import { messages } from "./i18n";
 import type { Language, RepositoryProbeResult, SyncItem, SyncPolicy, SyncProvider, SyncRecord, SyncView } from "./types";
 
@@ -47,6 +49,7 @@ const RECORD_ERROR_CODES = new Set([
   "GITHUB_REJECTED", "GITHUB_SERVER", "GITHUB_NETWORK", "GITHUB_TIMEOUT", "GITHUB_RATE_LIMIT",
   "GIT_UNAVAILABLE", "GIT_REPO", "GIT_BRANCH", "GIT_READ", "GIT_WRITE", "GIT_CONFLICT",
   "GIT_TIMEOUT", "GIT_CLEANUP", "GIT_FAILED",
+  ...Object.keys(backupTargetsCopy.en.errors),
 ]);
 export function repositoryCode(code: string) {
   return code === "OK" || RECORD_ERROR_CODES.has(code) ? code : "UNKNOWN";
@@ -56,6 +59,10 @@ export function deferredReason(reason: string, t: Copy) {
     : reason === "SYNC_CALLBACK" ? t.syncDeferredCallback
       : reason === "SYNC_LOCAL_CHANGED" ? t.syncDeferredChanged
         : t.syncDeferredUnknown;
+}
+
+export function repositoryConfigured(sync: SyncView) {
+  return !!sync.repo && ((sync.provider ?? "github") === "git" || sync.token_present) && sync.encryption_secret_present;
 }
 
 function ItemActions({ item, name, t, busy, canRun, onRun, onAutoSync, onToggle, onRemove }: {
@@ -105,6 +112,7 @@ function ApplicationDetails({ item, t }: { item: SyncItem; t: Copy }) {
 type Props = {
   tab: SyncTab;
   language: Language;
+  platform?: string;
   sync: SyncView | null;
   busy: boolean;
   repo: string; token: string; encryptionSecret: string;
@@ -113,11 +121,16 @@ type Props = {
   repositoryProbe: RepositoryProbeResult | null; repositoryTesting: boolean; onTestRepository: () => void;
   repositoryCreating: boolean; onCreateRepository: () => void;
   targetDirty: boolean;
+  backupTargetsDirty?: boolean;
+  onBackupTargetsSaved?: (view: SyncView) => void;
+  onBackupTargetsDirtyChange?: (dirty: boolean) => void;
+  onBackupTargetsSavingChange?: (saving: boolean) => void;
   onRepo: (value: string) => void; onToken: (value: string) => void;
   onPassword: (value: string) => void;
   archivePassword: string; onArchivePassword: (value: string) => void;
   archiveBusy: boolean; onExportArchive: () => void; onImportArchive: () => void;
    onSaveTarget: () => void; onRefresh: () => void; onRun: (appId?: string) => void;
+  onDisconnectPrimary?: () => void;
    onAutoSync: (item: SyncItem, enabled: boolean) => void;
   onToggle: (item: SyncItem, enabled: boolean) => void; onRemove: (item: SyncItem) => void;
   warningText: (value: string) => string;
@@ -175,12 +188,16 @@ export default function SyncPanels(props: Props) {
       <p className="sync-message">{t.syncConflictPolicy}</p>
     </section>;
   }
-  const configured = !!sync.repo && ((sync.provider ?? "github") === "git" || sync.token_present) && sync.encryption_secret_present;
-  if (tab === "target") return <section className="card sync-card" aria-label={t.syncTargetGroup}>
+  const configured = repositoryConfigured(sync);
+  const backupCopy = backupTargetsCopy[language];
+  const backupTargets = backupTargetsOf(sync);
+  const directoryOnly = !sync.repo && backupTargets.length > 0;
+  if (tab === "target") return <><section className="card sync-card" aria-label={t.syncTargetGroup}>
     <div className="card-top"><h2>{t.syncTargetGroup}</h2>
-      <span className="badge">{configured ? `${sync.repo} · ${t.syncTargetConfigured}` : t.syncTargetUnconfigured}</span>
+      <span className="badge">{configured ? `${sync.repo} · ${t.syncTargetConfigured}` : directoryOnly ? backupCopy.directoryOnly : t.syncTargetUnconfigured}</span>
       {props.targetDirty && <span className="badge warning">{t.unsaved}</span>}</div>
-    <p className="sync-intro">{t.syncTargetIntro}</p>
+    {!directoryOnly && <p className="sync-intro">{t.syncTargetIntro}</p>}
+    <p className="sync-intro">{backupCopy.repositoryIntro}</p>
     <fieldset disabled={busy}>
       <label htmlFor="sync-provider">{t.syncProvider}</label>
       <select id="sync-provider" value={props.provider} onChange={(event) => props.onProvider(event.target.value as SyncProvider)}>
@@ -220,16 +237,29 @@ export default function SyncPanels(props: Props) {
       </dl>
       {!props.repositoryProbe.cleanup_ok && props.repositoryProbe.probe_ref && <p className="system-warning">{t.repositoryCleanupRequired} <code>{props.repositoryProbe.probe_ref}</code></p>}
     </div>}
-  </section>;
+    {props.onDisconnectPrimary && <div className="actions">
+      <button type="button" disabled={busy || sync.running} onClick={props.onDisconnectPrimary}>{backupCopy.disconnectRepository}</button>
+    </div>}
+  </section>
+    <BackupTargets sync={sync} language={language} busy={busy} platform={props.platform}
+      onSaved={props.onBackupTargetsSaved} onDirtyChange={props.onBackupTargetsDirtyChange}
+      onSavingChange={props.onBackupTargetsSavingChange} />
+  </>;
   const applications = sync.items.filter((item) => item.kind === "application");
   const enabledCount = applications.filter((item) => item.enabled).length;
+  const backupErrors = new Set(backupTargets.flatMap((target) =>
+    target.error_code ? [backupTargetStatusText(target.error_code, language)] : []));
+  const backupReady = canRunDirectoryBackup(sync);
+  const canRun = backupReady || (configured && enabledCount > 0);
+  const canRunApplication = backupReady || configured;
+  const targetDraftDirty = props.targetDirty || props.backupTargetsDirty;
   return <section className="card sync-card" aria-label={t.sync}>
     <div className="card-top"><h2>{t.sync}</h2>
       <span className={`badge ${sync.status.state === "error" ? "warning" : ""}`}>
         {sync.running || sync.status.state === "running" ? t.syncing : sync.status.state === "success" ? t.syncSuccess : sync.status.state === "error" ? t.syncError : t.syncNever}
       </span></div>
-    <p className="sync-intro">{t.syncIntro}</p>
-    <p className="sync-intro">{t.syncConflictPolicy}</p>
+    <p className="sync-intro">{directoryOnly ? backupCopy.backupOnly : t.syncIntro}</p>
+    {sync.repo && <p className="sync-intro">{t.syncConflictPolicy}</p>}
     {!!sync.warnings?.length && <p className="system-warning" role="alert">{[...new Set(sync.warnings.map(props.warningText))].join(" ")}</p>}
     {!!sync.deferred?.length && <div className="sync-deferred" role="status" aria-label={t.syncDeferredTitle}>
       <strong>{t.syncDeferredTitle}</strong>
@@ -239,16 +269,18 @@ export default function SyncPanels(props: Props) {
       </li>)}</ul>
       <small>{t.syncDeferredHelp}{sync.next_sync_at && <> · {t.nextSyncAt}: <time dateTime={sync.next_sync_at}>{sync.next_sync_at}</time></>}</small>
     </div>}
-    <SettingsSection title={t.syncItems} summary={`${enabledCount} / ${applications.length}`}>
-      {!applications.length && <p className="sync-message">{t.noApplicationSync}</p>}
+    <SettingsSection title={t.syncItems} summary={directoryOnly && !applications.length ? undefined : `${enabledCount} / ${applications.length}`}>
+      {!applications.length && !directoryOnly && <p className="sync-message">{t.noApplicationSync}</p>}
+      {directoryOnly && !sync.items.some((item) => item.enabled) && <p className="sync-message">{backupCopy.noEnabledItems}</p>}
       <ul className="sync-list application-list">{applications.map((item) => {
         const name = `${item.application?.app_name ?? item.label} · ${item.label}`;
         return <li key={item.id}><ApplicationDetails item={item} t={t} />
-          <ItemActions item={item} name={name} t={t} busy={busy} canRun={configured && !props.targetDirty && !sync.running}
+          <ItemActions item={item} name={name} t={t} busy={busy} canRun={canRunApplication && !targetDraftDirty && !sync.running}
             onRun={props.onRun} onAutoSync={props.onAutoSync} onToggle={onToggle} onRemove={onRemove} /></li>;
       })}</ul>
       <div className="actions">
-        <button className="primary" disabled={busy || !configured || props.targetDirty || sync.running || !enabledCount} onClick={() => props.onRun()}>{t.syncNow}</button></div>
+        <button className="primary" disabled={busy || !canRun || targetDraftDirty || sync.running} onClick={() => props.onRun()}>{t.syncNow}</button></div>
+      {backupErrors.size > 0 && <p className="sync-message" role="status">{[...backupErrors].join(" ")}</p>}
     </SettingsSection>
     <div className="sync-archive" aria-label={t.syncArchive}>
       <h3>{t.syncArchive}</h3>
@@ -264,9 +296,9 @@ export default function SyncPanels(props: Props) {
     <div className="sync-status">
       <div><small>{t.syncLastAt}</small><strong>{sync.status.last_synced_at || "—"}</strong></div>
       <div><small>{t.syncApplicationCount}</small><strong>{enabledCount}</strong></div>
-      <div><small>{t.syncRemote}</small><strong>{sync.status.remote_url || sync.status.remote_path}</strong></div>
+      {sync.repo && <div><small>{t.syncRemote}</small><strong>{sync.status.remote_url || sync.status.remote_path}</strong></div>}
     </div>
-    {sync.status.message && sync.status.state !== "success" && <p className="sync-message">{sync.status.message}</p>}
+    {!backupTargets.length && sync.status.message && sync.status.state !== "success" && <p className="sync-message">{sync.status.message}</p>}
   </section>;
 }
 
@@ -289,6 +321,8 @@ function ApplicationsPanel(props: Props) {
     };
   }, [open]);
   const applications = sync!.items.filter((item) => item.kind === "application");
+  const canRun = (repositoryConfigured(sync!) || canRunDirectoryBackup(sync!)) &&
+    !props.targetDirty && !props.backupTargetsDirty && !sync!.running;
   const draft = props.application;
   const fields = [
     ["app_id", t.applicationId], ["app_name", t.applicationName],
@@ -316,8 +350,7 @@ function ApplicationsPanel(props: Props) {
         const name = `${application?.app_name ?? item.label} · ${item.label}`;
         return <li key={item.id}>
           <ApplicationDetails item={item} t={t} />
-          <ItemActions item={item} name={name} t={t} busy={busy}
-            canRun={!!sync!.repo && ((sync!.provider ?? "github") === "git" || sync!.token_present) && sync!.encryption_secret_present && !props.targetDirty && !sync!.running}
+          <ItemActions item={item} name={name} t={t} busy={busy} canRun={canRun}
             onRun={props.onRun} onAutoSync={props.onAutoSync} onToggle={onToggle} onRemove={onRemove} />
         </li>;
       })}

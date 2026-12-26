@@ -20,6 +20,10 @@ struct Metadata {
     pending: Option<Stamp>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     exact_import: bool,
+    // Only a local edit needs notification. A non-epoch stamp can equally
+    // represent an import or an edit the manager already has on its schedule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unreported_edit: bool,
 }
 
 pub(crate) struct State {
@@ -28,25 +32,34 @@ pub(crate) struct State {
     dirty: bool,
 }
 
+fn export(adapter: &dyn ConfigAdapter) -> Result<(Sensitive, Option<DateTime<Utc>>)> {
+    let (value, time) = adapter
+        .read_versioned()
+        .map_err(|code| crate::adapter_error(&code))?;
+    Ok((Sensitive(value), time.map(DateTime::<Utc>::from)))
+}
+
 impl State {
     pub(crate) fn load(path: &Path, adapter: &dyn ConfigAdapter) -> Result<Self> {
-        let value = Sensitive(adapter.read().map_err(|_| err("SYNC_CONFIG"))?);
+        let (value, saved_time) = export(adapter)?;
         let sha256 = crate::digest(&value.0)?;
         let bytes = platform::read(path, 4096)?;
+        let first_use = bytes.is_none();
         let metadata: Metadata = match bytes {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| err("SYNC_CONFIG"))?,
-            None => Metadata {
-                current: Stamp {
-                    sha256: sha256.clone(),
-                    updated_at: adapter
-                        .initial_modified_at(&value.0)
-                        .map_err(|code| crate::adapter_error(&code))?
-                        .map(|time| DateTime::<Utc>::from(time).min(Utc::now()).to_rfc3339())
-                        .unwrap_or_else(|| EPOCH.into()),
-                },
-                pending: None,
-                exact_import: false,
-            },
+            None => {
+                let modified = saved_time.map(|time| time.min(Utc::now()));
+                Metadata {
+                    current: Stamp {
+                        sha256: sha256.clone(),
+                        updated_at: modified.map_or_else(|| EPOCH.into(), |time| time.to_rfc3339()),
+                    },
+                    pending: None,
+                    exact_import: false,
+                    unreported_edit: modified
+                        .is_some_and(|time| time > DateTime::<Utc>::UNIX_EPOCH),
+                }
+            }
         };
         for stamp in std::iter::once(&metadata.current).chain(metadata.pending.iter()) {
             if !valid_digest(&stamp.sha256) || !valid_time(&stamp.updated_at) {
@@ -56,16 +69,12 @@ impl State {
         let mut state = Self {
             path: path.into(),
             metadata,
-            dirty: true,
+            dirty: first_use,
         };
-        state.observe(&sha256, || {
-            adapter
-                .initial_modified_at(&value.0)
-                .ok()
-                .flatten()
-                .map(DateTime::<Utc>::from)
-                .filter(|time| *time <= Utc::now())
-        })?;
+        state.observe(
+            &sha256,
+            || Ok(saved_time.filter(|time| *time <= Utc::now())),
+        )?;
         Ok(state)
     }
 
@@ -81,11 +90,12 @@ impl State {
     fn observe(
         &mut self,
         sha256: &str,
-        modified_at: impl FnOnce() -> Option<DateTime<Utc>>,
+        modified_at: impl FnOnce() -> Result<Option<DateTime<Utc>>>,
     ) -> Result<()> {
         if let Some(pending) = self.metadata.pending.take() {
             let exact = std::mem::take(&mut self.metadata.exact_import);
             if sha256 == pending.sha256 || (!exact && sha256 != self.metadata.current.sha256) {
+                self.metadata.unreported_edit = false;
                 self.metadata.current = Stamp {
                     sha256: sha256.into(),
                     updated_at: pending.updated_at,
@@ -104,10 +114,11 @@ impl State {
                 .ok_or_else(|| err("SYNC_CONFIG"))?;
             self.metadata.current = Stamp {
                 sha256: sha256.into(),
-                updated_at: modified_at()
+                updated_at: modified_at()?
                     .map_or(next, |time| time.max(next))
                     .to_rfc3339(),
             };
+            self.metadata.unreported_edit = true;
             self.dirty = true;
         }
         self.persist()
@@ -117,13 +128,27 @@ impl State {
         &self.metadata.current.updated_at
     }
 
+    pub(crate) fn unreported_edit(&self) -> bool {
+        self.metadata.unreported_edit
+    }
+
+    pub(crate) fn acknowledge(&mut self) -> Result<()> {
+        self.metadata.unreported_edit = false;
+        self.dirty = true;
+        self.persist()
+    }
+
     pub(crate) fn snapshot(
         &mut self,
         adapter: &dyn ConfigAdapter,
     ) -> Result<(Zeroizing<Vec<u8>>, String)> {
-        let value = Sensitive(adapter.read().map_err(|_| err("SYNC_CONFIG"))?);
+        let (value, saved_time) = export(adapter)?;
         let bytes = canonical(&value.0)?;
-        self.observe(&crate::hash(&bytes), || Some(Utc::now()))?;
+        self.observe(&crate::hash(&bytes), || {
+            // A delayed observation must not move a known save past a newer remote edit.
+            let now = Utc::now();
+            Ok(Some(saved_time.unwrap_or(now).min(now)))
+        })?;
         Ok((bytes, self.metadata.current.updated_at.clone()))
     }
 
@@ -172,6 +197,7 @@ impl State {
         }
         if self.metadata.exact_import {
             self.metadata.current = self.metadata.pending.take().expect("pending import");
+            self.metadata.unreported_edit = false;
             self.metadata.exact_import = false;
             self.dirty = true;
             self.persist()?;

@@ -1,6 +1,5 @@
 // Settings-page focused review tests: synthetic IPC only. No OS registration,
-// no real preference files, no vault. Every active test asserts current behavior;
-// suspected defects are parked in describe.skip("PENDING FIX SET-xx").
+// no real preference files, no vault.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -177,22 +176,34 @@ describe("tray capability gating", () => {
     const tray = screen.getByRole("switch", { name: /关闭窗口后/ });
     expect(silent).toBeDisabled();
     expect(tray).toBeDisabled();
-    // The stored preference is still rendered as checked even though the
-    // current session forces a visible window.
-    expect(silent).toBeChecked();
-    expect(tray).toBeChecked();
+    expect(silent).not.toBeChecked();
+    expect(tray).not.toBeChecked();
     expect(screen.getByRole("switch", { name: /开机启动/ })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "隐藏到托盘" })).toBeNull();
     expect(screen.getByRole("alert")).toHaveTextContent("系统托盘不可用");
     expect(screen.queryByText(/raw native detail/)).toBeNull();
 
-    // A language-only save re-persists the unchangeable "checked" values.
+    // Saving a language change preserves the preferences for the next session.
     await userEvent.selectOptions(screen.getByLabelText("界面语言"), "en");
     await userEvent.click(screen.getByRole("button", { name: "Save settings" }));
     await screen.findByText("Settings saved.");
     expect(ipc.invoke).toHaveBeenCalledWith("settings_save", {
       settings: { silent_start: true, close_to_tray: true, language: "en" },
     });
+    const savedSilent = screen.getByRole("switch", { name: "Start silently" });
+    const savedTray = screen.getByRole("switch", {
+      name: "Keep running in tray when closed",
+    });
+    expect(savedSilent).not.toBeChecked();
+    expect(savedTray).not.toBeChecked();
+    expect(savedSilent).toHaveAccessibleDescription(/The saved preference is on\./);
+
+    backend = { ...backend, tray_available: true, warnings: [] };
+    await userEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(savedSilent).toBeEnabled();
+    expect(savedSilent).toBeChecked();
+    expect(savedTray).toBeEnabled();
+    expect(savedTray).toBeChecked();
   });
 });
 
@@ -360,20 +371,28 @@ describe("save failures are classified before they are reported", () => {
   });
 });
 
-describe.skip("PENDING FIX SET-06: tray-unavailable switches keep a stale checked value", () => {
-  it("does not show a checked preference that this session refuses to honor", async () => {
+describe("SET-06: tray-unavailable switch descriptions", () => {
+  it("shows both switches as off and describes each saved preference", async () => {
     backend = {
       ...backend,
       silent_start: true,
+      close_to_tray: false,
       tray_available: false,
       warnings: ["TRAY_UNAVAILABLE: raw detail"],
     };
     await openSettings();
-    const silent = screen.getByRole("switch", { name: /静默启动/ });
+    const silent = screen.getByRole("switch", { name: "静默启动" });
+    const tray = screen.getByRole("switch", { name: "关闭窗口后保留在托盘" });
     expect(silent).toBeDisabled();
-    // Current: checked=true even though silent start cannot take effect and the
-    // user has no way to clear the stored preference.
     expect(silent).not.toBeChecked();
+    expect(silent).toHaveAccessibleDescription(
+      "系统托盘不可用。本次运行已停用，已保存偏好为开启。",
+    );
+    expect(tray).toBeDisabled();
+    expect(tray).not.toBeChecked();
+    expect(tray).toHaveAccessibleDescription(
+      "系统托盘不可用。本次运行已停用，已保存偏好为关闭。",
+    );
   });
 });
 

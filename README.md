@@ -1,6 +1,6 @@
 # AI配置管理器 / AI Config Manager
 
-Tauri 2 桌面配置工具，默认中文，支持英文。仅在本机管理 `~/.config/ai.yml` 的对话、向量、Laya 决策和 CosyVoice 语音接口配置，提供加密保存、最近十次变更、托盘、自启动、静默启动（二者默认开启）、显式的 `/models` 连接测试、GitHub 加密同步、保存后自动同步、本地 Unix socket 的 JSON/REST 接口以及共享核心的 CLI / Skill。应用图标为在地深色圆角底上的绿色 `A` 字符。
+Tauri 2 桌面配置工具，默认中文，支持英文。管理当前用户 `~/.config/ai.yml` 中的多个 OpenAI 兼容对话模型，以及向量、Laya 决策和 CosyVoice 语音接口。支持加密保存、最近十次变更、托盘、自启动和静默启动（后两项默认开启）。支持按需连接与推理测试、GitHub 或自定义 Git 主仓双向同步，以及本地和 SSH 加密目录备份。桌面、CLI / Skill 和本地 Unix socket 的 JSON/REST 接口共用核心库。应用图标为在地深色圆角底上的绿色 `A` 字符。
 
 ## 环境与安装
 
@@ -20,18 +20,30 @@ npm run tauri -- dev
 
 ### 测试、构建与打包
 
+在 Windows 上运行基础验证。已安装原生 GUI 依赖时，可加 `-Desktop` 运行桌面测试。
+
+```powershell
+powershell -File scripts/verify.ps1
+powershell -File scripts/verify.ps1 -Desktop
+```
+
+在 macOS 或 Linux 上运行对应脚本。使用 `--desktop` 运行桌面测试。
+
 ```sh
-npm test -- --run
-npm run build
-cargo test --locked
-cargo fmt --all -- --check
+sh scripts/verify.sh
+sh scripts/verify.sh --desktop
+```
+
+基础验证依次运行 `npm ci`、前端测试和生产构建、核心与 CLI 测试、`integrations/rust` 和 `src-tauri/settings-tests` 的独立工作区测试，以及根工作区的 Rust 格式检查。桌面开关额外运行 `cargo test --locked -p ai-config-manager`。托盘、自启动、系统凭据存储和安装包仍需逐平台验收。[桌面集成](docs/native-integration.md)
+
+```sh
 npm run tauri -- build   # 自动启用 custom-protocol（内嵌前端）
 # 直接调用 cargo 时：cargo build --locked --release -p ai-config-manager --features custom-protocol
 # 缺少 custom-protocol 的 release 构建会以 dev 模式加载 build.devUrl，产物不可分发
 cargo build --locked --release -p ai-config-cli
 ```
 
-`cargo test` 默认只运行核心与 CLI，不要求 GUI 库；桌面原生测试可用 `cargo test --locked -p ai-config-manager`，需要上面的原生依赖。`scripts/verify.sh` / `scripts/verify.ps1` 顺序执行基础验证。安装包位于 `target/release/bundle`，CLI 为 `target/release/ai-config-manager-cli`（Windows 为 `.exe`）；源码构建也保留 `ai-config` 兼容命令。Windows MSI 和 NSIS 需要管理员权限，将 CLI 安装到系统目录；Linux deb/rpm 将 CLI 安装到 `/usr/local/bin`。AppImage 是免安装程序，其 CLI 位于包内，独立 CLI 归档可从 Release 下载并手动安装；macOS app/DMG 同样不修改系统 PATH。Windows NSIS 安装包会先显示安装语言选择（简体中文/English），中文系统默认中文；MSI 固定使用 `zh-CN`。安装后的显示名称为 **AI配置管理器**，桌面可执行文件为 `ai-config-manager.exe`。Windows 安装包在 Windows 原生环境生成。不要把跨平台 `cargo check` 当成安装或桌面运行通过。
+安装包位于 `target/release/bundle`，CLI 为 `target/release/ai-config-manager-cli`（Windows 为 `.exe`）；源码构建也保留 `ai-config` 兼容命令。Windows MSI 和 NSIS 需要管理员权限，将 CLI 安装到系统目录；Linux deb/rpm 将 CLI 安装到 `/usr/local/bin`。AppImage 是免安装程序，其 CLI 位于包内，独立 CLI 归档可从 Release 下载并手动安装；macOS app/DMG 同样不修改系统 PATH。Windows NSIS 安装包会先显示安装语言选择（简体中文/English），中文系统默认中文；MSI 固定使用 `zh-CN`。安装后的显示名称为 **AI配置管理器**，桌面可执行文件为 `ai-config-manager.exe`。Windows 安装包在 Windows 原生环境生成。
 
 推送与项目版本一致的 `v*` 标签会触发 `.github/workflows/release.yml`：先执行前端与 Rust 验证，再在 Windows、macOS（Apple silicon）和 Linux 上构建安装包及独立 CLI，并自动发布为 GitHub Release。工作流修复后也可使用 `gh workflow run release.yml -f tag=v0.2.0` 重建已有标签，不移动标签。构建产物未签名。
 
@@ -65,17 +77,25 @@ other_settings:
   labels: [internal, workstation]
 ```
 
-四个接口块彼此独立：保存任一块不会改动其他块的地址、模型或密钥。`openai` 必须提供密钥；`embedding`、`laya`、`cosyvoice` 面向本地无鉴权服务，`api_key` 可为空，空值不会发送 `Authorization`。`/v1/models` 测试对四类接口共用；qwen3 本地网关通常为 `http://127.0.0.1:8848/v1`。
+现有 `ai.openai` 配置可直接读取，对应原有模型 ID `default`。每个对话模型有独立的 Base URL、模型名、API Key，以及 `pricing`（`free` / `paid`）和 `size`（`large` / `small`）属性。缺省属性为 `paid` 和 `large`，实际计费由服务商决定。`ai.openai` 始终保存当前默认对话模型，`ai.chat_models` 保存其他模型，`ai.default_chat_model` 记录当前默认 ID。兼容接口继续从 `ai.openai` 读取。向量、Laya 和 CosyVoice 各自保留独立配置。
+
+原有 `default` 对话模型要求 API Key。新增对话模型以及 `embedding`、`laya`、`cosyvoice` 可配置无鉴权服务，空密钥省略 `Authorization` 头。qwen3 本地网关通常为 `http://127.0.0.1:8848/v1`。
 
 示例的 `BASE64_ENVELOPE` 仅表示格式，不能当作真实加密值。已有明文 API Key 可读取且不会回传前端；再次保存时可迁移为加密。保存保留未修改字段的 YAML **值语义**，不保留注释、缩进、锚点表现形式或键的原始排列。拒绝重复键、多文档、复杂非字符串映射键、自定义标签及非有限数值等歧义输入；格式错误时不覆盖原文件。
 
-Base URL 限定 HTTP(S)，必须有主机，不允许用户名、密码、查询参数或 fragment。四个接口均要求模型非空且不含控制字符；`openai` 密钥不得为空。普通保存与 `check` 不做网络可达性检查；离线校验也不证明上游账号、模型权限或计费额度有效。**测试 AI 连接**（GUI 按钮或 `ai-config-manager-cli test`）只有在用户明确触发时，才会携带已保存密钥（空密钥不带授权头）对 `{base_url}/models` 发起一次 GET 请求；不读取响应正文、不跟随重定向、不使用模型对话端点。该检查假设服务兼容 OpenAI 的 `/models` 端点；不支持时返回 `endpoint_unsupported`。HTTP 会明文传输网络数据，只有信任本机代理时才应使用。
+Base URL 限定 HTTP(S)，必须有主机，禁止用户名、密码、查询参数和 fragment。模型名必须非空且不含控制字符。保存与 `check` 在本地执行。HTTP 会明文传输网络数据，只有信任本机代理时才应使用。
+
+### 连接测试与真实模型测试
+
+**测试 AI 连接**（GUI 按钮或 `ai-config-manager-cli test`）显式发送一次 `GET {base_url}/models`，使用已保存的非空密钥。测试根据 HTTP 状态判断结果，忽略响应正文，遇到重定向即停止。HTTP 404 或 405 返回 `endpoint_unsupported`。
+
+**真实模型测试**由用户显式发起，可测试单个已保存模型或批量测试已配置模型。请求使用已保存的配置和密钥发送实际输入，服务商可能计费或消耗配额。对话调用 `/chat/completions`，向量调用 `/embeddings`，Laya 调用 `/systemone`，CosyVoice 调用 `/audio/speech`。若单项或批量测试包含 CosyVoice，用户须先确认拥有测试音色的使用权。协议与结果字段见 [模型测试](docs/model-testing.md)。
 
 ## 加密、解密与安全边界
 
 使用 RustCrypto AES-256-GCM，随机 256 位数据密钥来自操作系统随机源，并保存在操作系统凭据存储中。每次加密产生新的 96 位 nonce，固定附加认证数据为 UTF-8 `ai-config-manager:api-key:v1`。
 
-`ENC(v1:BASE64)` 的 BASE64 使用标准 alphabet 与 padding，解码字节为 `12 字节 nonce || AES-GCM ciphertext || 16 字节认证标签`。密文可位于 `ai.openai.api_key` 及各命名接口的 `api_key`；空密钥保持为空，不生成密文。没有自定义密码学，也没有源码内固定密钥。
+`ENC(v1:BASE64)` 的 BASE64 使用标准 alphabet 与 padding，解码字节为 `12 字节 nonce || AES-GCM ciphertext || 16 字节认证标签`。默认和其他对话模型、各命名接口的 `api_key` 均可加密保存。空密钥保持为空，不生成密文。没有自定义密码学，也没有源码内固定密钥。
 
 读取时先识别 ENC 版本，再向安全存储读取原密钥，验证 GCM 标签后在 Rust 内存中使用明文；可信 SDK 显式请求解密读取接口时，可通过已鉴权的本地 socket 获得该明文。缺失密钥、错误格式、未知版本、锁定 vault 或认证失败都会明确失败，不新建替代解密密钥、不降级、不把密钥返回前端。首次加密保存才可以创建新密钥。配置中的保存值和凭据存储中的数据密钥必须同时可用；单独复制 YAML 到另一台机器通常无法解密。
 
@@ -95,7 +115,7 @@ Base URL 限定 HTTP(S)，必须有主机，不允许用户名、密码、查询
 
 ### SHA-256 的对象
 
-摘要针对**完整配置的语义内容，包括在后端解密后的全部接口 API Key**，不是随机 ENC 密文，也不是脱敏视图。先把每个已配置接口的 `api_key` 替换为内存中的明文，递归转换为 JSON：映射键按字典序，数组保持顺序，字符串/布尔/null/有限数字按 JSON 编码，无额外空白；对 UTF-8 字节计算小写十六进制 SHA-256。注释、YAML 格式及加密 nonce 不影响摘要；其他字段的语义变化会影响摘要。不进行 URL 大小写等业务归一化。详情与具体数字规范见核心设计。
+摘要针对**完整配置的语义内容，包括在后端解密后的全部对话模型及命名接口 API Key**，不是随机 ENC 密文，也不是脱敏视图。先把各模型及接口的 `api_key` 替换为内存中的明文，递归转换为 JSON：映射键按字典序，数组保持顺序，字符串/布尔/null/有限数字按 JSON 编码，无额外空白；对 UTF-8 字节计算小写十六进制 SHA-256。注释、YAML 格式及加密 nonce 不影响摘要；其他字段的语义变化会影响摘要。不进行 URL 大小写等业务归一化。详情与具体数字规范见核心设计。
 
 摘要不是签名，也不是第三方可信审计证明。由于包含密钥，持有历史并已知其他内容的人可猜测低熵密钥，因此必须使用高熵 API Key 并保护历史文件。加密与明文存储模式不改变语义摘要。
 
@@ -115,9 +135,9 @@ Base URL 限定 HTTP(S)，必须有主机，不允许用户名、密码、查询
 - SDK 显式解密读取：单行 JSON 操作 `read_decrypted`，或 REST `GET /ai-config/decrypted`，在同一 `agent.token` 鉴权后返回 `base_url`、`model`、明文 `api_key` 和存储状态 `encrypted`。命名接口使用 `read_endpoint {kind}`、`read_endpoint_decrypted {kind}`、`test_endpoint {kind}`、`check_endpoint {kind}` 和 `save_endpoint {kind, request}`，`kind` 为 `openai`、`embedding`、`laya` 或 `cosyvoice`；原 `read`/`save`/`test` 仍等价于 `openai`。所有字段来自同一次已验证的配置快照。此接口只供同一系统用户的可信本地程序使用；不要记录响应，令牌持有者可以获取 API Key。
 - HTTP/1.1 REST：请求行、`Authorization: Bearer <agent.token>`（或 `X-Agent-Token`）和 JSON 响应。每个连接处理一个请求，响应格式为 `{ "ok": true, "data": ... }` 或 `{ "ok": false, "error": ... }`。
 
-单行 JSON 也支持全部同步操作：`sync_read`、`sync_save_settings`、`sync_add_item`、`sync_set_item_enabled`、`sync_remove_item`、`sync_run`、`sync_register_application`、`sync_run_application`、`sync_set_application_auto_sync`。请求外层保持 `{"version":1,"token":"<agent.token>","op":{...}}` 并以换行结束；例如 `op` 为 `{"op":"sync_add_item","label":"MyApp","path":"/absolute/path/app.json","enabled":true}`。保存目标使用 `{"op":"sync_save_settings","request":{"repo":"owner/repo","github_token":null,"encryption_secret":null}}`，两个秘密字段为空时保留已存值。调用者从私密令牌文件读取鉴权信息，不将其打印或放进命令参数。
+单行 JSON 支持同步操作。请求外层保持 `{"version":1,"token":"<agent.token>","op":{...}}` 并以换行结束。例如 `op` 为 `{"op":"sync_add_item","label":"MyApp","path":"/absolute/path/app.json","enabled":true}`。保存主仓使用 `{"op":"sync_save_settings","request":{"repo":"owner/repo","github_token":null,"encryption_secret":null}}`，两个秘密字段为空时保留已存值。调用者从私密令牌文件读取鉴权信息，不将其打印或放进命令参数。主仓、备份与应用操作详见 [同步协议](docs/sync-protocol.md)。
 
-第三方应用通过 socket 注册文件或应用回调后，可调用全局 `sync_run`（REST `POST /sync/run`），或只同步自己的 `sync_run_application { app_id }`（REST `POST /sync/applications/{app_id}/run`）。`sync_set_application_auto_sync { app_id, enabled }`（REST `PATCH /sync/applications/{app_id}/automation`，body `{ "enabled": false }`）控制该应用是否参与定时同步；手动同步仍可用，且不会推迟全局调度。管理器会合并已保存的 GitHub 或自定义 Git 仓库中的加密快照。同一进程同步期间的目标/项目修改及重复同步返回 `SYNC_BUSY`。外部同步操作完成后，桌面刷新列表与结果，同时保留用户正在编辑的同步草稿。调用已发出但响应丢失时，先查询 `/sync` 或 `sync_read` 确认结果。
+第三方应用通过 socket 注册文件或应用回调后，可调用全局 `sync_run`（REST `POST /sync/run`），或只同步自己的 `sync_run_application { app_id }`（REST `POST /sync/applications/{app_id}/run`）。`sync_set_application_auto_sync { app_id, enabled }`（REST `PATCH /sync/applications/{app_id}/automation`，body `{ "enabled": false }`）控制该应用是否参与定时同步；手动同步仍可用，且不会推迟全局调度。同一进程同步期间的目标/项目修改及重复同步返回 `SYNC_BUSY`。外部同步操作完成后，桌面刷新列表与结果，同时保留用户正在编辑的同步草稿。调用已发出但响应丢失时，先查询 `/sync` 或 `sync_read` 确认结果。
 
 可直接运行的接入示例见 [examples/sync_config.py](examples/sync_config.py)（Linux/macOS Python AF_UNIX）；Windows 可通过下方 Rust CLI 完成相同流程。
 
@@ -141,7 +161,7 @@ REST 接口：
 | POST | `/sync/items` | 注册 `label`、`path`、`enabled` 同步项 |
 | PATCH | `/sync/items/{id}` | 启用/停用同步项 |
 | DELETE | `/sync/items/{id}` | 移除同步项 |
-| POST | `/sync/run` | 执行一次加密合并同步，应用较新配置 |
+| POST | `/sync/run` | 按已保存的目标执行主仓同步和目录备份 |
 | POST | `/sync/applications/{app_id}/run` | 仅同步该应用的已启用同步项 |
 | PATCH | `/sync/applications/{app_id}/automation` | 设置该应用是否参与定时同步 |
 | POST / GET | `/sync/applications` | 注册/查询第三方应用配置，含名称和 Unix socket 回调接口 |
@@ -165,33 +185,39 @@ curl --unix-socket ~/.config/ai-config-manager/agent.sock \
 
 `ai-config-manager-cli` 默认先尝试代理：应用运行时由应用读写；应用未运行时直接使用同一核心读写文件。显式 `--config PATH` 始终走文件路径。代理连接失败不会在“请求已经发出”之后盲目重试，避免重复提交。
 
-## GitHub 与自定义 Git 配置同步
+## 主仓同步与加密目录备份
 
 侧边栏提供“配置 / 历史记录 / 同步列表 / 应用注册 / 同步记录 / 设置”六个入口。同步列表只展示已注册第三方应用的配置同步项，支持启停、移除和手动同步；没有应用项时引导先注册。应用注册页展示应用列表，点击“注册应用”打开注册弹窗。设置页保留“常规 / 同步目标 / 自动化 / 关于”四个 Tab。同步管理页面与设置之间切换保留未保存输入，离开到配置/历史或关闭窗口时提供草稿保护。
+
+在“同步目标”中可配置一个 GitHub 或自定义 Git 主仓，用于拉取、合并和上传。可以同时附加本地目录和 SSH 目录，或留空主仓，只运行目录备份。目录仅接收备份，为 AI 配置、注册文件和应用分别保存独立的加密 JSON。主仓同步成功后，备份使用本轮已确认的本机版本。
+
+添加 Windows 本地目录时，默认路径为 `D:\@aiconfig`。SSH 目录使用远端绝对路径、系统 SSH 凭据和已建立的主机信任。主仓与目录备份共用系统凭据存储中的加密密码。[同步协议](docs/sync-protocol.md)
 
 - AI 配置默认注册，包含解密后的可移植 YAML；其他配置通过绝对文件路径注册，单文件上限 1 MiB。
 - GitHub Token 与加密密码只保存在系统凭据存储（Windows Credential Manager / macOS Keychain / Linux Secret Service），不写入 `sync.json`，界面只显示是否已保存。
 - 自定义 Git 选择 `provider: "git"`，支持 HTTPS、SSH、SCP SSH 地址和绝对本地仓库路径，可指定分支（默认 `main`）。依赖系统安装的 Git，通过当前用户的 credential helper 或 SSH Agent 认证；请提前配置凭据和 SSH 主机信任。Git 不弹出交互提示，URL 中不允许嵌入密码或 HTTP 用户名。该模式不需要 GitHub Token，同步加密密码仍保存在系统凭据库。
 - “测试仓库读写权限”测试当前表单草稿，无需保存或提供加密密码。两种模式都需要系统 Git：实际读取远端，再推送并删除唯一临时分支 `ai-config-manager-probe/<随机标识>`，不改同步分支。界面分别展示读取、写入、清理结果；清理失败会给出待手工删除的分支。通用写权限通过后，指定分支仍可能受保护规则限制。
-- 同步包使用 Argon2id 派生密钥、AES-256-GCM 加密，上传到仓库的 `.ai-config-manager/sync.enc`。密码丢失后无法恢复同步内容。
-- 保存任一 AI 接口成功后，核心会写入一个待同步标记。桌面调度器在约 2 秒去抖后提前下一次计划同步，并复用同一加密快照；若保存发生在同步进行中，本轮结束后会再安排一次，避免新配置等待完整间隔。目标未配置、自动同步关闭或 AI 同步项停用时标记保留，待条件满足后生效。内容未变化的快照不会重复上传。
-- Token 需要目标仓库的 Contents 读写权限。每次同步先解密远端快照，按每项 `updated_at` 比较，新配置覆盖旧配置；远端较新的内容会应用到本机已注册且启用的配置。AI 配置通过原有版本检查、加密和历史事务写回；其他文件检查内容摘要后原子替换，应用回调通过 `expected_sha256` 拒绝并发编辑。远端路径永远不用于本地写入。
-- `sync.json` 只保存仓库类型与分支、同步项/应用注册、策略/下次时间、实际状态与同步记录，不保存秘密。
+- 主仓和目录快照均使用 Argon2id 派生密钥和 AES-256-GCM 加密。主仓写入 `.ai-config-manager/sync.enc`，目录写入加密 JSON 文件。密码丢失后无法恢复加密内容。
+- 保存 AI 接口或编辑对话模型后，核心会写入一个待同步标记。桌面调度器在约 2 秒去抖后提前下一次计划同步；若保存发生在同步进行中，本轮结束后会再安排一次，避免新配置等待完整间隔。目标未配置、自动同步关闭或 AI 同步项停用时标记保留，待条件满足后生效。内容未变化时，主仓无需重复上传。
+- GitHub Token 需要主仓的 Contents 读写权限。主仓同步先解密远端快照，按每项 `updated_at` 合并。远端胜出的配置仅写回本轮参与的本机注册项。AI 配置通过版本检查、加密和历史事务写回。其他文件检查内容摘要后原子替换，应用回调通过 `expected_sha256` 拒绝并发编辑。写回使用本机注册的路径。
+- `sync.json` 保存仓库类型与分支、备份目录、同步项与应用注册、策略、调度时间和运行记录。同步凭据保存在系统凭据存储中。
 - REST 的 `/sync`、`/sync/settings`、`/sync/items`、`/sync/run` 提供同样的列表、注册、配置与执行能力。
 
 第三方应用使用稳定的 `app_id` + `config_id` 注册，同一配置在各设备上使用相同标识。同步接口为本机 Unix socket 的 HTTP 回调：GET 返回 base64 配置和更新时间，PUT 接收较新配置并进行摘要比较。注册是幂等更新，接口路径可因设备而不同。完整请求、响应及示例见 [同步协议](docs/sync-protocol.md)。
 
 “同步记录”展示触发来源、时间、结果、上传/下载/冲突数量与固定错误码，按完成时间倒序最多保留 100 条，超出的记录会从磁盘自动删除。“自动同步与清理”默认开启定时同步，间隔默认 10 分钟，可配置 1–1440 分钟；尚未保存同步目标时只推进下次同步时间，不记录失败；关闭窗口到托盘后仍运行，退出进程后停止。历史默认保留 30 天，可配置 0–3650 天，0 表示仅保留数量上限；该时间策略也清理 AI 配置历史，其 10 条上限保持不变。应用启动、后台每分钟及同步完成时执行清理，并提供立即清理按钮。
 
-第三方应用未运行、socket 已移除或回调超时时记为 `SYNC_APPLICATION_OFFLINE`（REST 503），不会让整次同步失败：该应用本次跳过，远端配置保留，并出现在同步页的“等待自动重试的同步项”中。网络或仓库临时不可用（`GITHUB_NETWORK`、`GITHUB_TIMEOUT`、`GITHUB_SERVER`、`GIT_*` 超时/读写失败、`SYNC_VAULT`）以及存在待重试项时，会按 1、2、4、8 分钟退避重试，上限为配置的同步间隔；应用后上线或网络恢复后自动补齐。连续尝试不会形成紧凑重试循环，永久性错误（Token/仓库/密码错误）仍按正常间隔重试。
+第三方应用未运行、socket 已移除或回调超时时，该项记为 `SYNC_APPLICATION_OFFLINE`（REST 503）。全局同步继续处理其他可用项，保留离线项的主仓副本和已有目录备份。参与自动化的离线项进入待重试列表。仅同步该应用时按实际失败报告结果。网络或仓库临时不可用，以及存在待重试项时，按 1、2、4、8 分钟退避重试，上限为配置的同步间隔。Token、仓库或密码错误仍按正常间隔重试。
 
-GitHub 409/422 写入竞争最多自动拉取、合并并重试 3 次；相同时间戳按内容摘要确定一致顺序。请保持各设备时钟准确。错误密码或无效远端数据会失败，避免覆盖无法验证的内容。
+主仓不可达、鉴权失败或快照无法校验时，主仓同步报错。在加密密码和本机配置可用时，仍尝试将可读取的配置写入各目录。SSH 目录离线或目录写入失败按目标记录，其他目标仍继续，已完成的写入保留。查看每个目标的最近成功时间与错误状态来确认结果。
 
-自定义 Git 在临时 bare 仓库中读写加密快照，通过分支 lease 检查并发更新，最多重试合并 3 次；不检出工作树、不运行本地 hooks、不修改分支中的其他文件。SDK 已在相邻目录 [`.sdk/ai-config-manager`](../.sdk/ai-config-manager/README.md) 更新到 0.4.0，提供四类接口配置、应用注册、同步项管理、双仓库目标、权限测试、策略、记录和清理的完整 `AgentClient` 接口。
+GitHub 409/422 写入竞争最多进行 3 次拉取、合并和尝试。请保持各设备时钟准确。并发与相同时间戳的处理规则见 [同步协议](docs/sync-protocol.md)。
+
+自定义 Git 在临时 bare 仓库中读写加密快照，通过分支 lease 检查并发更新，最多重试合并 3 次；不检出工作树、不运行本地 hooks、不修改分支中的其他文件。相邻目录的 Python SDK 0.4.0 提供 `AgentClient`，用于四类接口配置、应用注册、同步项管理、GitHub 与自定义 Git 仓库设置、权限测试、策略、记录和清理。[Python SDK](../.sdk/ai-config-manager/README.md)
 
 ## CLI 与 Skill
 
-安装包提供 `ai-config-manager-cli`；源码构建的兼容命令 `ai-config` 功能相同。将 `skill/ai-config` 复制到使用者的 Skill 目录（例如 `~/.codex/skills/ai-config`）。它不自动安装、不保存新凭据；只有显式 `test` 才访问配置中指定的服务。
+安装包提供 `ai-config-manager-cli`，源码构建也提供兼容命令 `ai-config`。将 `skill/ai-config` 复制到使用者的 Skill 目录（例如 `~/.codex/skills/ai-config`）。仅显式连接测试和真实模型测试会访问配置中的模型服务。对话模型管理、真实模型测试与同步命令的参数见 [CLI 参考](docs/cli.md)。
 
 ```sh
 ai-config-manager-cli status
@@ -211,11 +237,11 @@ ai-config-manager-cli sync-add --path /absolute/path/app.json --label MyApp
 ai-config-manager-cli sync
 ```
 
-CLI 只输出单个 JSON 结果，成功退出码 0，失败 1；`--help` 输出帮助文本。read 返回脱敏元数据，check 验证并在内存解密，history 返回脱敏记录，test 返回连接测试分类（**顶层 `ok` 表示命令完成，`data.ok` 表示连接结果**）。`set` 默认加密；未提供 `--api-key-stdin` 时保留原密钥，只有显式 `--plaintext` 才写入明文。密钥只能从 stdin 读取，从不接受 argv。没有导出明文密钥选项。读操作可能创建私密锁文件；history 会完成已经提交的待恢复历史，因此不是字节意义上的零写入诊断。
+CLI 的命令结果为单个 JSON 对象，`--help` 输出帮助文本。`read` 返回脱敏元数据，`check` 在内存中解密并校验，`history` 返回脱敏记录。连接测试的 `data.ok` 表示连接结果。`set` 默认加密；未提供 `--api-key-stdin` 时保留原密钥，只有显式 `--plaintext` 才写入明文。密钥只能从 stdin 读取，从不接受 argv。没有导出明文密钥选项。读操作可能创建私密锁文件；history 会完成已经提交的待恢复历史，因此不是字节意义上的零写入诊断。
 
 可信 Rust 工具直接依赖 `crates/core` 并使用 `Store::with_config`。回调获得同一快照的 Base URL、模型和 `with_secret` 访问器；不得将访问器中的秘密打印、序列化或交给不可信子进程。实际发送授权头需要调用工具自己获得对指定服务的授权，该库不自动发送。
 
-`sync-status`、`sync-add` 和 `sync` 要求桌面应用运行并走同一个 AF_UNIX socket，Linux/macOS/Windows 均可使用。首次在设置页保存 GitHub 或自定义 Git 目标后，其他应用只需注册路径并触发同步。同步命令不支持 `--config`，应用未运行时返回 `AGENT_UNAVAILABLE`，不会另建同步状态或直接访问仓库。
+`sync-status`、`sync-add` 和 `sync` 要求桌面应用运行并走同一个 AF_UNIX socket，Linux/macOS/Windows 均可使用。保存主仓或备份目录后，其他应用可以注册配置并触发同步。同步命令不支持 `--config`，应用未运行时返回 `AGENT_UNAVAILABLE`，不会另建同步状态或直接访问仓库。
 
 其他同步管理操作可以通过 `agent` 从标准输入传入一个 socket 协议 JSON 对象，覆盖应用注册、目标设置、同步项开关、策略和历史等操作；完整操作及字段见 [同步协议](docs/sync-protocol.md)。例如：
 
@@ -231,8 +257,10 @@ printf '%s' '{"op":"sync_run_application","app_id":"my-editor"}' | ai-config-man
 ```
 src/                     React UI 与集中式文案
 src-tauri/               桌面命令、窗口、托盘与应用设置
-crates/core/             配置、加密、历史、原子文件、平台权限、本地代理/REST、连接测试与 GitHub 同步
+crates/core/             配置、加密、历史、原子文件、平台权限、本地代理/REST、模型测试与同步备份
 crates/cli/              无凭据输出的 CLI（代理优先，文件回退）
+integrations/rust/       供第三方应用使用的 Rust 同步集成
+src-tauri/settings-tests/ 独立的无 GUI 设置测试工作区
 skill/ai-config/         可复用 Skill
 scripts/                 验证及可复现源码打包
 .github/workflows/       构建验证配置

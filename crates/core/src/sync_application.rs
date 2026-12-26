@@ -5,9 +5,11 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::Path,
-    time::Duration,
+    sync::{mpsc, Arc, Mutex, Weak},
+    thread,
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -21,6 +23,8 @@ const MAX_ENCODED_CONTENT: usize = MAX_CONTENT.div_ceil(3) * 4;
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_CONNECTING: usize = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +172,15 @@ fn offline_error(error: std::io::Error) -> crate::Error {
 }
 
 fn request(interface: &SyncInterface, method: &str, body: &[u8]) -> Result<Response> {
+    request_until(interface, method, body, Instant::now() + TIMEOUT)
+}
+
+fn request_until(
+    interface: &SyncInterface,
+    method: &str,
+    body: &[u8],
+    deadline: Instant,
+) -> Result<Response> {
     validate_interface(interface)?;
     // This connection is independent of the manager client: only these fixed
     // headers and the callback payload are sent, with no authentication token.
@@ -179,17 +192,85 @@ fn request(interface: &SyncInterface, method: &str, body: &[u8]) -> Result<Respo
     if headers.len() > MAX_HEADERS || body.len() > MAX_BODY {
         return Err(err("SYNC_CALLBACK"));
     }
-    let mut stream = Stream::connect(&interface.socket_path).map_err(offline_error)?;
-    stream
-        .set_read_timeout(Some(TIMEOUT))
-        .and_then(|_| stream.set_write_timeout(Some(TIMEOUT)))
-        .map_err(|_| err("SYNC_CALLBACK"))?;
+    let stream = connect(&interface.socket_path, deadline)?;
+    let mut stream = CallbackStream { stream, deadline };
+    // A lost PUT response can mean the adapter committed. Reconcile on the
+    // next sync with a new GET and digest check, never by replaying this body.
     stream
         .write_all(headers.as_bytes())
         .and_then(|_| stream.write_all(body))
-        .and_then(|_| stream.flush())
         .map_err(offline_error)?;
     read_response(stream)
+}
+
+fn connect(path: &str, deadline: Instant) -> Result<Stream> {
+    // UnixStream::connect can block on a full accept queue before any socket
+    // timeouts can be set. A late connector only owns the path, never a PUT.
+    static CONNECTING: Mutex<Vec<(Weak<str>, Instant)>> = Mutex::new(Vec::new());
+    if !Path::new(path).try_exists().map_err(offline_error)? {
+        return Err(err("SYNC_APPLICATION_OFFLINE"));
+    }
+    let path: Arc<str> = path.into();
+    let connect_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+    {
+        // Repeated syncs against one stalled listener must leave room for others.
+        let mut pending = CONNECTING.lock().map_err(|_| err("SYNC_CALLBACK"))?;
+        pending.retain(|(entry, _)| entry.strong_count() != 0);
+        if pending.len() >= MAX_CONNECTING
+            || pending.iter().any(|(entry, expires)| {
+                *expires <= Instant::now() && entry.upgrade().as_deref() == Some(&*path)
+            })
+        {
+            return Err(err("SYNC_APPLICATION_OFFLINE"));
+        }
+        pending.push((Arc::downgrade(&path), connect_deadline));
+    }
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("sync-connect".into())
+        .spawn(move || {
+            let stream = Stream::connect(&*path);
+            drop(path);
+            let _ = send.send(stream);
+        })
+        .map_err(|_| err("SYNC_CALLBACK"))?;
+    receive
+        .recv_timeout(connect_deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| err("SYNC_APPLICATION_OFFLINE"))?
+        .map_err(offline_error)
+}
+
+struct CallbackStream {
+    stream: Stream,
+    deadline: Instant,
+}
+
+impl CallbackStream {
+    // A per-read timeout is renewed by every byte of a slow response.
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for CallbackStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for CallbackStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 fn read_response(mut stream: impl Read) -> Result<Response> {
@@ -204,7 +285,11 @@ fn read_response(mut stream: impl Read) -> Result<Response> {
         let limit = remaining.min(chunk.len());
         let count = stream.read(&mut chunk[..limit]).map_err(offline_error)?;
         if count == 0 {
-            return Err(err("SYNC_CALLBACK"));
+            return Err(err(if received.is_empty() {
+                "SYNC_APPLICATION_OFFLINE"
+            } else {
+                "SYNC_CALLBACK"
+            }));
         }
         received.extend_from_slice(&chunk[..count]);
         if let Some(end) = received.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -526,7 +611,43 @@ mod tests {
     }
 
     #[test]
+    fn slow_reply_has_one_deadline_and_put_is_not_replayed() {
+        let (_directory, interface) = interface();
+        let listener = Listener::bind(&interface.socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&mut stream);
+            assert!(headers.starts_with("PUT /config "));
+            for byte in b"HTTP/1.1 204 No Content\r\n\r\n" {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().err().unwrap().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        });
+        let started = Instant::now();
+        let result = request_until(
+            &interface,
+            "PUT",
+            b"{}",
+            started + Duration::from_millis(300),
+        );
+        assert_eq!(result.err().unwrap(), err("SYNC_APPLICATION_OFFLINE"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn offline_applications_report_a_distinct_code() {
+        assert_eq!(
+            read_response(io::empty()).err().unwrap(),
+            err("SYNC_APPLICATION_OFFLINE")
+        );
         let (_directory, interface) = interface();
         assert_eq!(
             fetch(&interface).err().unwrap().code,

@@ -1,4 +1,4 @@
-use crate::agent::{AgentSyncSettings, RestRequest, RestResponse};
+use crate::agent::{self, AgentOp, AgentSyncSettings, RestRequest, RestResponse};
 use crate::sync::{
     ApplicationRegistration, RepositoryTestRequest, SyncPolicy, SyncStore, SyncTrigger,
 };
@@ -40,8 +40,56 @@ pub fn handle_rest(store: &Store, sync: &SyncStore, request: &RestRequest) -> Re
         ("GET", "/ai-config") => store.load().map(ok).unwrap_or_else(fail),
         ("GET", "/ai-config/decrypted") => crate::agent::decrypted_config_response(store),
         ("GET", "/ai-config/history") => store.history().map(ok).unwrap_or_else(fail),
+        ("GET", "/ai-config/chat-models") => dispatch(store, sync, Ok(AgentOp::ChatModels)),
+        ("POST", "/ai-config/chat-models") => dispatch(
+            store,
+            sync,
+            body(request).map(|request| AgentOp::SaveChatModel { request }),
+        ),
+        ("POST", "/ai-config/chat-models/remove") => dispatch(
+            store,
+            sync,
+            body::<ChatModelRevision>(request).map(|ChatModelRevision { id, revision }| {
+                AgentOp::RemoveChatModel { id, revision }
+            }),
+        ),
+        ("POST", "/ai-config/chat-models/default") => dispatch(
+            store,
+            sync,
+            body::<ChatModelRevision>(request).map(|ChatModelRevision { id, revision }| {
+                AgentOp::SetDefaultChatModel { id, revision }
+            }),
+        ),
+        ("POST", "/ai-config/model-tests") => dispatch(
+            store,
+            sync,
+            body::<ModelTestBody>(request).map(|test| AgentOp::TestModel {
+                endpoint: test.endpoint,
+                chat_id: test.chat_id,
+                voice_consent: test.voice_consent,
+            }),
+        ),
+        ("POST", "/ai-config/model-tests/all") => {
+            let test = if request.body.is_empty() {
+                Ok(BatchModelTestBody::default())
+            } else {
+                body::<BatchModelTestBody>(request)
+            };
+            dispatch(
+                store,
+                sync,
+                test.map(|test| AgentOp::TestAllModels {
+                    voice_consent: test.voice_consent,
+                }),
+            )
+        }
         ("GET", "/sync") => ok(sync.view()),
         ("GET", "/sync/status") => ok(sync.view().status),
+        ("POST", "/sync/backup-targets") => dispatch(
+            store,
+            sync,
+            body(request).map(|request| AgentOp::SyncSaveBackupTargets { request }),
+        ),
         ("POST", "/sync/settings") => match body::<AgentSyncSettings>(request) {
             Ok(mut settings) => sync
                 .save_repository_settings(
@@ -139,6 +187,35 @@ pub fn handle_rest(store: &Store, sync: &SyncStore, request: &RestRequest) -> Re
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ChatModelRevision {
+    id: String,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelTestBody {
+    endpoint: EndpointKind,
+    chat_id: Option<String>,
+    #[serde(default)]
+    voice_consent: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchModelTestBody {
+    #[serde(default)]
+    voice_consent: bool,
+}
+
+fn dispatch(store: &Store, sync: &SyncStore, op: Result<AgentOp, Error>) -> RestResponse {
+    op.and_then(|op| agent::dispatch(store, sync, op))
+        .map(ok)
+        .unwrap_or_else(fail)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ItemBody {
     #[serde(default)]
     label: Option<String>,
@@ -170,12 +247,19 @@ fn ok<T: Serialize>(data: T) -> RestResponse {
 
 fn fail(error: Error) -> RestResponse {
     let status = match error.code.as_str() {
-        "SYNC_BUSY" | "GITHUB_CONFLICT" | "GIT_CONFLICT" | "SYNC_LOCAL_CHANGED" => 409,
-        "NOT_FOUND" | "SYNC_ITEM_MISSING" | "GITHUB_REPO_NOT_FOUND" => 404,
+        "CONFLICT" | "CHAT_MODEL_DEFAULT" | "SYNC_BUSY" | "GITHUB_CONFLICT" | "GIT_CONFLICT"
+        | "SYNC_LOCAL_CHANGED" => 409,
+        "NOT_FOUND" | "CHAT_MODEL_NOT_FOUND" | "SYNC_ITEM_MISSING" | "GITHUB_REPO_NOT_FOUND" => 404,
         "SYNC_VAULT" | "GITHUB_SERVER" | "GITHUB_NETWORK" | "GITHUB_TIMEOUT"
         | "GITHUB_RATE_LIMIT" | "IO" => 502,
         "SYNC_APPLICATION_OFFLINE" => 503,
         "INVALID_ARGUMENT"
+        | "INVALID_URL"
+        | "INVALID_MODEL"
+        | "INVALID_KEY"
+        | "BACKUP_KIND"
+        | "BACKUP_LOCATION"
+        | "BACKUP_UNSAFE_PATH"
         | "SYNC_CONFIG"
         | "SYNC_REPO"
         | "SYNC_TOKEN"

@@ -9,4 +9,29 @@
       </Directory>
     </DirectoryRef>
   </Fragment>
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="AiConfigManagerAutostart" Guid="*" Win64="yes">
+        <RegistryKey Root="HKLM" Key="Software\Microsoft\Active Setup\Installed Components\{21C05686-AC90-4B8D-BCD1-3DF43BD7479B}">
+          <RegistryValue Name="StubPath" Type="string" Value="&quot;[INSTALLDIR]ai-config-manager.exe&quot; --initialize-autostart" KeyPath="yes" />
+          <RegistryValue Name="Executable" Type="string" Value="[INSTALLDIR]ai-config-manager.exe" />
+          <RegistryValue Name="Locale" Type="string" Value="MSI:[ProductCode]:[INSTALLDIR]" />
+          <RegistryValue Name="Version" Type="string" Value="1,0,0,0" />
+        </RegistryKey>
+        <!-- Keep StartupApproved intact so the user's session can honor legacy opt-outs. -->
+        <RemoveRegistryValue Id="LegacyMachineStartup" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="AI配置管理器" />
+      </Component>
+    </DirectoryRef>
+    <!-- RemoveRegistry uses the registry view of its owning component. -->
+    <DirectoryRef Id="TARGETDIR">
+      <Component Id="AiConfigManagerLegacyRun32" Guid="672AE312-2554-4007-A3AD-5DC654D54A42" Win64="no" KeyPath="yes" Feature="External">
+        <RemoveRegistryValue Id="LegacyMachineStartup32" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="AI配置管理器" />
+      </Component>
+    </DirectoryRef>
+    <!-- Run as the uninstalling user while both the executable and its Active Setup entry exist. -->
+    <CustomAction Id="RemoveAiConfigManagerAutostart" FileKey="Path" ExeCommand="--remove-autostart" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveAiConfigManagerAutostart" Before="RemoveRegistryValues">Installed AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
 </Wix>

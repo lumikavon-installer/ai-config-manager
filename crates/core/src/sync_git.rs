@@ -206,6 +206,11 @@ impl GitRepository {
                 command.env_remove(key);
             }
         }
+        #[cfg(test)]
+        command.env("GIT_CONFIG_NOSYSTEM", "1").env(
+            "GIT_CONFIG_GLOBAL",
+            self.directory.path().join("empty-global"),
+        );
         command
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "Never")
@@ -533,13 +538,14 @@ impl GitRepository {
         let tree =
             oid_output(self.checked(&["write-tree"], None, SMALL_OUTPUT, "GIT_WRITE", &budget)?)?;
         let commit = self.commit(&tree, expected_head, &budget)?;
-        if self.push_ref(&self.branch_ref, Some(&commit), expected_head, &budget)? {
-            return Ok(commit);
-        }
+        // An ambiguous transport failure can follow a successful update. Check
+        // the selected branch even after an apparent success (e.g. a dry run).
+        let pushed = self.push_ref(&self.branch_ref, Some(&commit), expected_head, &budget);
         match self.remote_head(&self.branch_ref, &budget) {
             Ok(current) if current.as_deref() == Some(&commit) => Ok(commit),
             Ok(current) if current.as_deref() != expected_head => Err(err("GIT_CONFLICT")),
-            _ => Err(err("GIT_WRITE")),
+            Err(error) => Err(error),
+            _ => Err(pushed.err().unwrap_or_else(|| err("GIT_WRITE"))),
         }
     }
 

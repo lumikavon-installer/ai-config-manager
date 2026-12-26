@@ -32,6 +32,7 @@ impl Vault for NoVault {
 
 struct Manager {
     paths: ManagerPaths,
+    token: &'static str,
     path: PathBuf,
     store: Arc<Store>,
     secrets: Arc<Secrets>,
@@ -42,13 +43,37 @@ struct Manager {
 
 impl Manager {
     fn new(root: &Path) -> Self {
-        platform::private_dir(root).unwrap();
-        let (listener, socket_guard) = transport::bind(root).unwrap();
+        Self::with_token(root, TOKEN)
+    }
+
+    fn with_token(root: &Path, token: &'static str) -> Self {
         let paths = ManagerPaths {
-            socket: socket_guard.path.clone(),
+            socket: root.join("agent.sock"),
             token: root.join("agent.token"),
         };
-        platform::atomic_write(&paths.token, TOKEN.as_bytes()).unwrap();
+        Self::listen(root, paths, token)
+    }
+
+    fn for_home(home: &Path, token: &'static str) -> Self {
+        let agent::AgentPaths {
+            socket,
+            token: path,
+        } = agent::paths_for_home(home);
+        Self::listen(
+            &home.join(".config/ai-config-manager"),
+            ManagerPaths {
+                socket,
+                token: path,
+            },
+            token,
+        )
+    }
+
+    fn listen(root: &Path, paths: ManagerPaths, token: &'static str) -> Self {
+        platform::private_dir(root).unwrap();
+        let listener = agent::bind(&paths.socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        agent::write_token(&paths.token, token).unwrap();
         let path = root.join("sync.json");
         let store = Arc::new(Store::new(root.join("ai.yml"), Arc::new(NoVault)));
         let secrets = Arc::new(Secrets::default());
@@ -60,7 +85,6 @@ impl Manager {
         let worker_sync = sync.clone();
         let worker_store = store.clone();
         let server = thread::spawn(move || {
-            let _socket_guard = socket_guard;
             while !worker_stop.load(Ordering::Acquire) {
                 let (stream, _) = match listener.accept() {
                     Ok(pair) => pair,
@@ -75,13 +99,14 @@ impl Manager {
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
                 // Last-handle shutdown may cancel an observer's socket read.
-                let _ = agent::serve_stream(stream, TOKEN, &|op| {
+                let _ = agent::serve_stream(stream, token, &|op| {
                     agent::dispatch(&worker_store, &worker_sync.lock().unwrap(), op)
                 });
             }
         });
         Self {
             paths,
+            token,
             path,
             store,
             secrets,
@@ -92,7 +117,7 @@ impl Manager {
     }
 
     fn request(&self, op: AgentOp) -> Value {
-        agent::request_at(&self.paths.socket, TOKEN, op)
+        agent::request_at(&self.paths.socket, self.token, op)
             .unwrap()
             .into_result()
             .unwrap()
@@ -123,6 +148,23 @@ impl Manager {
         self.request(AgentOp::SyncRead)
     }
 
+    fn deadline(&self) -> chrono::DateTime<chrono::Utc> {
+        state::instant(self.view()["next_sync_at"].as_str().unwrap()).unwrap()
+    }
+
+    fn run_soon(&self) -> Value {
+        let due = self.deadline();
+        assert!(due <= chrono::Utc::now() + chrono::Duration::seconds(2));
+        let view = self
+            .sync
+            .lock()
+            .unwrap()
+            .run_due_sync(due)
+            .unwrap()
+            .unwrap();
+        serde_json::to_value(view).unwrap()
+    }
+
     fn policy(&self, enabled: bool) {
         self.request(AgentOp::SyncSavePolicy {
             policy: SyncPolicy {
@@ -151,6 +193,8 @@ impl Drop for Manager {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
         self.server.take().unwrap().join().unwrap();
+        fs::remove_file(&self.paths.socket).unwrap();
+        fs::remove_file(&self.paths.token).unwrap();
     }
 }
 
@@ -197,7 +241,8 @@ impl Settings {
     }
 
     fn save_at(&self, portable: Value, modified: &str) {
-        self.save(portable);
+        let _lock = self.mutation.lock().unwrap();
+        self.save_locked(portable);
         let modified = chrono::DateTime::parse_from_rfc3339(modified)
             .unwrap()
             .into();
@@ -274,6 +319,147 @@ fn record(view: &Value, uploaded: usize, downloaded: usize) {
     assert_eq!(view["records"][0]["state"], "success", "{view}");
     assert_eq!(view["records"][0]["uploaded_count"], uploaded);
     assert_eq!(view["records"][0]["downloaded_count"], downloaded);
+}
+
+#[test]
+fn discovery_matches_the_agent_for_short_and_long_profiles() {
+    let short = Path::new(if cfg!(windows) { "C:/test" } else { "/test" });
+    let long = short.join("配置".repeat(24));
+    for home in [short, &long] {
+        let sdk = transport::manager_paths_for_home(home);
+        let manager = agent::paths_for_home(home);
+        assert_eq!(sdk.socket, manager.socket);
+        assert_eq!(sdk.token, manager.token);
+        assert_eq!(
+            sdk.token,
+            home.join(".config/ai-config-manager/agent.token")
+        );
+        assert_eq!(sdk.socket.starts_with(home), home != long);
+    }
+}
+
+#[test]
+fn late_manager_rotation_and_local_edits_schedule_once_without_a_manual_run() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("profile".repeat(12));
+    let remote = bare(directory.path());
+    let settings = Settings::new(&home.join("library"), "device-only");
+    let mut options = options(&home);
+    options.app_id = "archive-desk".into();
+    let handle = start_at(
+        options,
+        settings.clone(),
+        Some(transport::manager_paths_for_home(&home)),
+        Duration::from_millis(80),
+    )
+    .unwrap();
+    assert_eq!(get(&handle)["updated_at"], state::EPOCH);
+    assert_eq!(handle.cached_status().unwrap()["connected"], false);
+    let manager = Manager::for_home(&home, TOKEN);
+    eventually(|| handle.cached_status().unwrap()["registered"] == true);
+    manager.configure(&remote);
+    record(&manager.run_soon(), 1, 0);
+    eventually(|| handle.cached_status().unwrap()["last_synced_at"].is_string());
+    let deadline = manager.view()["next_sync_at"].clone();
+    drop(manager);
+    eventually(|| handle.cached_status().unwrap()["connected"] == false);
+    settings.save(json!({"theme":"dark"}));
+    handle.local_changed().unwrap();
+    assert_eq!(handle.cached_status().unwrap()["pending"], true);
+    let manager = Manager::for_home(
+        &home,
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    );
+    manager.configure(&remote);
+    eventually(|| manager.view()["next_sync_at"] != deadline);
+    record(&manager.run_soon(), 1, 0);
+    eventually(|| handle.cached_status().unwrap()["pending"] == false);
+    let settled = manager.view()["next_sync_at"].clone();
+    handle.local_changed().unwrap();
+    handle.0.shared.register(true).unwrap();
+    assert_eq!(manager.view()["next_sync_at"], settled);
+    assert_eq!(manager.view()["records"].as_array().unwrap().len(), 2);
+    stop(handle);
+}
+
+#[test]
+fn reconnect_pulls_edits_made_elsewhere_even_with_no_local_change() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = bare(root.path());
+    let receiver_root = root.path().join("manager-b");
+    let sender = Manager::new(&root.path().join("manager-a"));
+    let receiver = Manager::new(&receiver_root);
+    sender.configure(&remote);
+    receiver.configure(&remote);
+    let first = root.path().join("a");
+    let second = root.path().join("b");
+    let a = Settings::new(&first, "a-only");
+    let b = Settings::new(&second, "b-only");
+    let source = sender.app(&first, "editor", a.clone());
+    let target = receiver.app(&second, "editor", b.clone());
+    record(&receiver.run_soon(), 1, 0);
+    drop(receiver);
+    assert_eq!(target.status().unwrap()["connected"], false);
+
+    a.save(json!({"theme":"dark"}));
+    source.sync_now().unwrap();
+    let published = head(&remote);
+    let receiver = Manager::with_token(
+        &receiver_root,
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    );
+    receiver.configure(&remote);
+    assert_eq!(target.status().unwrap()["connected"], true);
+    record(&receiver.run_soon(), 0, 1);
+    assert_eq!(a.read().unwrap(), b.read().unwrap());
+    assert_eq!(head(&remote), published);
+    stop(target);
+
+    a.save(json!({"theme":"light"}));
+    source.sync_now().unwrap();
+    let published = head(&remote);
+    let target = receiver.app(&second, "editor", b.clone());
+    assert!(!target.0.shared.state.lock().unwrap().unreported_edit());
+    record(&receiver.run_soon(), 0, 1);
+    assert_eq!(a.read().unwrap(), b.read().unwrap());
+    assert_eq!(head(&remote), published);
+    let settled = receiver.deadline();
+    target.local_changed().unwrap();
+    target.0.shared.register(true).unwrap();
+    assert_eq!(receiver.deadline(), settled);
+    stop(target);
+    stop(source);
+}
+
+#[test]
+fn acknowledged_edit_respects_retry_backoff_until_another_change() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = Manager::new(&root.path().join("manager"));
+    manager.configure(&root.path().join("missing.git"));
+    let settings = Settings::new(root.path(), "local-only");
+    let handle = manager.app(root.path(), "archive-desk", settings.clone());
+    settings.save(json!({"theme":"dark"}));
+    handle.local_changed().unwrap();
+    eventually(|| !handle.0.shared.state.lock().unwrap().unreported_edit());
+    let due = manager.deadline();
+    let failure = manager.sync.lock().unwrap().run_due_sync(due).unwrap_err();
+    assert_eq!(failure.code, "GIT_READ");
+    let retry = manager.deadline();
+    assert!(retry >= due + chrono::Duration::minutes(1));
+    handle.local_changed().unwrap();
+    handle.0.shared.register(true).unwrap();
+    assert_eq!(manager.deadline(), retry);
+    assert_eq!(handle.cached_status().unwrap()["pending"], true);
+    stop(handle);
+    let handle = manager.app(root.path(), "archive-desk", settings.clone());
+    handle.0.shared.register(true).unwrap();
+    assert_eq!(manager.deadline(), retry);
+    assert_eq!(handle.cached_status().unwrap()["pending"], true);
+    settings.save(json!({"theme":"light"}));
+    handle.local_changed().unwrap();
+    eventually(|| manager.deadline() < retry);
+    assert_eq!(manager.view()["records"].as_array().unwrap().len(), 1);
+    stop(handle);
 }
 
 #[test]
@@ -449,6 +635,41 @@ fn first_contact_compares_saved_mtime_and_adopts_the_remote_stamp_for_equal_byte
 }
 
 #[test]
+fn delayed_observation_keeps_saved_time_and_recovers_an_unreported_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let settings = Settings::new(root.path(), "local-only");
+    let start = || {
+        start_at(
+            options(root.path()),
+            settings.clone(),
+            None,
+            OBSERVE_INTERVAL,
+        )
+        .unwrap()
+    };
+    let client = start();
+    settings.save_at(json!({"theme":"dark"}), "2025-01-01T00:00:00Z");
+    client.local_changed().unwrap();
+    let stamp = get(&client)["updated_at"].clone();
+    assert_eq!(stamp, "2025-01-01T00:00:00+00:00");
+    stop(client);
+
+    let client = start();
+    assert_eq!(get(&client)["updated_at"], stamp);
+    assert!(client.0.shared.state.lock().unwrap().unreported_edit());
+    let expected = digest(&settings.read().unwrap()).unwrap();
+    assert_eq!(
+        put(&client, &json!({"theme":"light"}), &expected, REMOTE_TIME).0,
+        200
+    );
+    stop(client);
+    let client = start();
+    assert_eq!(get(&client)["updated_at"], REMOTE_TIME);
+    assert!(!client.0.shared.state.lock().unwrap().unreported_edit());
+    stop(client);
+}
+
+#[test]
 fn restart_uses_saved_offline_edit_time_and_keeps_the_winning_remote_version() {
     let root = tempfile::tempdir().unwrap();
     let settings = Settings::new(root.path(), "local-only");
@@ -514,7 +735,11 @@ fn real_manager_callback_cas_preserves_concurrent_save_and_new_version_uploads()
     );
     let view = second.view();
     assert_eq!(view["deferred"][0]["reason"], "SYNC_LOCAL_CHANGED");
-    record(&view, 0, 0);
+    let conflict = &view["records"][0];
+    assert_eq!(conflict["state"], "error");
+    assert_eq!(conflict["error_code"], "SYNC_LOCAL_CHANGED");
+    assert_eq!(conflict["uploaded_count"], 0);
+    assert_eq!(conflict["downloaded_count"], 0);
     assert_eq!(b.applies.load(Ordering::Relaxed), 0);
     assert_eq!(b.read().unwrap()["theme"], "concurrent-save");
     assert_eq!(b.settings()["local_only"], "b-local");
@@ -538,12 +763,14 @@ fn application_results_ignore_other_app_failures_but_manager_busy_is_global() {
     let b_dir = root.path().join("b");
     let a = manager.app(&a_dir, "first", Settings::new(&a_dir, "a-only"));
     let b = manager.app(&b_dir, "second", Settings::new(&b_dir, "b-only"));
+    assert_eq!(b.status().unwrap()["repository_configured"], false);
     assert_eq!(b.sync_now().unwrap_err(), "SYNC_NOT_CONFIGURED");
     assert_eq!(b.status().unwrap()["error_code"], "SYNC_NOT_CONFIGURED");
     assert!(a.status().unwrap()["error_code"].is_null());
     assert!(a.status().unwrap()["last_synced_at"].is_null());
     let remote = bare(root.path());
     manager.configure(&remote);
+    assert_eq!(a.status().unwrap()["repository_configured"], true);
     a.sync_now().unwrap();
     let succeeded_at = a.status().unwrap()["last_synced_at"].clone();
     assert!(succeeded_at.is_string());

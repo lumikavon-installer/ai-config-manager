@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-model-test-all"
+description = "Enables the model_test_all command without any pre-configured scope."
+commands.allow = ["model_test_all"]
+
+[[permission]]
+identifier = "deny-model-test-all"
+description = "Denies the model_test_all command without any pre-configured scope."
+commands.deny = ["model_test_all"]

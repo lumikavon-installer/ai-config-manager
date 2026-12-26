@@ -29,8 +29,10 @@ it does not change permissions on the application directory. Each app/config
 pair permits one active instance. Additional starts return `SYNC_BUSY`. On
 Windows it uses `uds_windows` AF_UNIX sockets and a protected current-user DACL;
 Unix uses directories with mode `0700` and sockets/files with mode `0600`. Long
-socket paths fall back to a private directory under the canonical system temp
-directory, and paths exceeding 100 bytes are rejected.
+callback paths fall back to a private directory under the canonical system temp
+directory. The bridge uses a compact socket filename when needed and rejects
+callback paths exceeding 100 bytes. The SDK and agent use the same per-user
+fallback for a long home path and shorten it again if it exceeds `sun_path`.
 
 Implement `ConfigAdapter::read` as a JSON allowlist of portable preferences.
 `apply(value, expected_sha256)` must validate types/values, acquire the normal
@@ -50,10 +52,14 @@ comes from filesystem permissions; the manager token is sent only to the
 manager's newline JSON socket protocol. Callback responses use
 `Cache-Control: no-store`.
 
-The bridge stores only digest and timestamp metadata. On first use, defaults
-use the Unix epoch. `ConfigAdapter::initial_modified_at` can supply the saved
-mtime of the portable export. Future mtimes are capped on first use. When the
-export changed while the app was closed, the bridge advances the last version
+The bridge stores digest, timestamp and notification metadata. On first use,
+defaults use the Unix epoch. `ConfigAdapter::initial_modified_at` can supply the
+saved time of the exact portable export at startup and when the digest changes.
+Adapters with transactional storage can implement `read_versioned()` to read
+the export and its timestamp in the same snapshot.
+A delayed observation uses that save time. Future times are capped on first use
+and during live observation. When the export changed while the app was closed,
+the bridge advances the last version
 by one nanosecond or uses the source mtime if it is later and no later than the
 current time. An unchanged `local_changed()` call leaves the version intact.
 
@@ -69,8 +75,13 @@ clears the pending import.
 Startup succeeds while the manager is absent. A worker observes local changes
 and checks registration every five seconds. Registration preserves the existing
 enabled flag; the manager preserves automatic participation. Matching
-registrations are not rewritten. This worker does not initiate automatic sync
-runs: the manager owns scheduling. Callback serving runs on an independent
+registrations are not rewritten. `local_changed()` wakes the worker when the
+portable export changes. For managers advertising `application_change_notifications`,
+the worker reports the local version once through `sync_application_changed`.
+The journal retains unacknowledged edits across restarts. Acknowledged edits
+and imported versions do not generate fresh notifications after restart.
+The manager owns scheduling, automation policy and retry backoff. Older managers
+continue to use their periodic schedule. Callback serving runs on an independent
 thread so a manager request can call back while `sync_now()` waits.
 
 `status()`, `cached_status()`, `sync_now()`, `set_enabled(bool)`, and `set_auto_sync(bool)` return
@@ -83,6 +94,7 @@ the same sanitized JSON shape:
   "enabled": true,
   "auto_sync": true,
   "manager_auto_sync": true,
+  "repository_configured": true,
   "last_synced_at": "2026-01-12T08:09:10Z",
   "error_code": null,
   "running": false,
@@ -98,6 +110,9 @@ of the application; `set_enabled` changes this item. `sync_now` sends
 `sync_set_application_auto_sync { app_id, enabled }`. Global policy still gates
 automatic scheduling. `running` is the manager's global busy state and
 `application_running` reports whether the active attempt includes this item.
+`repository_configured` reports whether the manager has a repository target.
+It is unknown before the first manager response or if the target field is absent.
+It does not test network access or credentials.
 The manager keeps the latest result and last successful version for each item.
 `pending` is true when a local edit has no confirmed version, the versions
 differ, or the bridge cannot read the local version while preparing the status.
